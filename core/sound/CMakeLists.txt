@@ -69,6 +69,13 @@ if(COMMAND aetherkiri_sanitize_openal_link)
     aetherkiri_sanitize_openal_link()
 endif()
 
+# Shared OpenAL default output follower, see openal/CMakeLists.txt. The
+# consuming checkout may already have added it for runtimes that do not
+# require KiriKiri2.
+if(NOT TARGET aether_openal_device_follower)
+    add_subdirectory(${SOUND_PATH}/openal)
+endif()
+
 target_link_libraries(${PROJECT_NAME} PRIVATE
     Vorbis::vorbis
     Vorbis::vorbisfile
@@ -77,4 +84,5 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
     Opus::opus
     OpusFile::opusfile
     OpenAL::OpenAL
+    aether_openal_device_follower
 )
