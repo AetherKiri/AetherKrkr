@@ -1,4 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
+#include <archive.h>
+#include <archive_entry.h>
 
 #include "BinaryStream.h"
 #include "StorageIntf.h"
@@ -90,6 +92,30 @@ public:
         archives_.emplace_back(name);
     }
 
+    void sevenZip(const char *name,
+                  const std::vector<std::pair<std::string, std::string>> &files) {
+        std::unique_ptr<struct archive, decltype(&archive_write_free)> writer(
+            archive_write_new(), archive_write_free);
+        REQUIRE(writer);
+        REQUIRE(archive_write_set_format_7zip(writer.get()) == ARCHIVE_OK);
+        REQUIRE(archive_write_set_format_option(writer.get(), "7zip", "compression", "copy") == ARCHIVE_OK);
+        REQUIRE(archive_write_open_filename(writer.get(), (path_ / name).string().c_str()) == ARCHIVE_OK);
+        for(const auto &[path, data] : files) {
+            std::unique_ptr<archive_entry, decltype(&archive_entry_free)> entry(
+                archive_entry_new(), archive_entry_free);
+            REQUIRE(entry);
+            archive_entry_set_pathname(entry.get(), path.c_str());
+            archive_entry_set_filetype(entry.get(), AE_IFREG);
+            archive_entry_set_perm(entry.get(), 0644);
+            archive_entry_set_size(entry.get(), data.size());
+            REQUIRE(archive_write_header(writer.get(), entry.get()) == ARCHIVE_OK);
+            REQUIRE(archive_write_data(writer.get(), data.data(), data.size()) ==
+                    static_cast<la_ssize_t>(data.size()));
+        }
+        REQUIRE(archive_write_close(writer.get()) == ARCHIVE_OK);
+        archives_.emplace_back(name);
+    }
+
     void select(const char *name) {
         TVPProjectDir = root_;
         if(*name)
@@ -122,6 +148,24 @@ private:
     std::vector<std::string> archives_;
 };
 } // namespace
+
+TEST_CASE("a selected patch can start a renamed 7z project", "[storage][startup]") {
+    ArchiveProject project;
+    project.sevenZip("data.BIN", {{"Startup.tjs", "startup"},
+                                  {"system/initialize.tjs", "framework"},
+                                  {"translated.txt", "base"}});
+    project.archive("patch.xp3", {{"translated.txt", "patch"}});
+    project.sevenZip("unrelated.dat", {{"system/startup.tjs", "nested"},
+                                        {"unrelated.txt", "unrelated"}});
+    SECTION("existing library entry") { project.select("patch.xp3"); }
+    SECTION("directory entry") { project.select(""); }
+
+    TVPBoostAutoMountPaths();
+    CHECK(project.read(TJS_W("startup.tjs")) == "startup");
+    CHECK(project.read(TJS_W("system/initialize.tjs")) == "framework");
+    CHECK(project.read(TJS_W("translated.txt")) == "patch");
+    CHECK(TVPGetPlacedPath(TJS_W("unrelated.txt")).IsEmpty());
+}
 
 TEST_CASE("loose KAG Project translations override archive-qualified resources",
           "[storage][startup]") {
