@@ -11,6 +11,7 @@
 #include "StorageIntf.h"
 #include "SysInitIntf.h"
 #include "SystemControl.h"
+#include "SystemIntf.h"
 #include "WindowIntf.h"
 #include "WindowImpl.h"
 #include "tvpgl.h"
@@ -70,17 +71,24 @@ public:
         TVPScriptEngine->EvalExpression(expression, &result);
         return result.AsInteger();
     }
-    bool send(uint32_t type, int x = 200, int y = 100) {
+    bool queue(uint32_t type, int x = 200, int y = 100, int button = 0) {
         EngineInputEvent event;
         event.type = type;
         event.x = x;
         event.y = y;
+        event.button = button;
         event.delta_y = 1;
         event.key_code = 65;
         event.unicode_codepoint = 0x4e2d;
-        const bool delivered = loop_->HandleInputEvent(event);
+        return loop_->HandleInputEvent(event);
+    }
+    void deliver() {
         TVPDeliverAllEvents();
         loop_->CompleteInputFrame();
+    }
+    bool send(uint32_t type, int x = 200, int y = 100) {
+        const bool delivered = queue(type, x, y);
+        deliver();
         return delivered;
     }
 
@@ -103,6 +111,52 @@ TEST_CASE("host input reaches the visible startup window", "[input][window]") {
     CHECK(runtime.value(TJS_W("setup.releases")) == 1);
     CHECK(runtime.value(TJS_W("setup.presses")) == 1);
     CHECK(runtime.value(TJS_W("main.downs + main.keys + main.presses")) == 0);
+}
+
+TEST_CASE("mouse handlers observe button state in delivery order", "[input][window]") {
+    WindowRuntime runtime;
+    auto *global = TVPScriptEngine->GetGlobalNoAddRef();
+    auto *system = TVPCreateNativeClass_System();
+    tTJSVariant value(system);
+    global->PropSet(TJS_MEMBERENSURE, TJS_W("System"), nullptr, &value, global);
+    system->Release();
+    runtime.run(TJS_W(
+        "var events = [];"
+        "function buttons() { return System.getKeyState(1) + 2 * System.getKeyState(2); }"
+        "class ButtonWindow extends Window {"
+        "  function ButtonWindow() { super.Window(); }"
+        "  function onMouseDown(x,y,b,s) { events.add('down' + buttons()); }"
+        "  function onClick(x,y) { events.add('click' + buttons()); }"
+        "  function onMouseUp(x,y,b,s) { events.add('up' + buttons()); }"
+        "}"
+        "main.visible = false; invalidate setup; setup = new ButtonWindow();"
+        "setup.visible = true;"));
+
+    SECTION("a click sees the press and its mouse-up sees the release") {
+        REQUIRE(runtime.send(kEngineInputPointerDown));
+        REQUIRE(runtime.send(kEngineInputPointerUp));
+        CHECK(runtime.value(TJS_W("events.join(',') == 'down1,click1,up0'")));
+    }
+    SECTION("queued clicks preserve other held buttons and a subsequent press") {
+        REQUIRE(runtime.queue(kEngineInputPointerDown, 100, 100));
+        REQUIRE(runtime.queue(kEngineInputPointerDown, 100, 100, 1));
+        REQUIRE(runtime.queue(kEngineInputPointerUp, 100, 100));
+        REQUIRE(runtime.queue(kEngineInputPointerDown, 200, 100));
+        REQUIRE(runtime.queue(kEngineInputPointerUp, 200, 100));
+        REQUIRE(runtime.queue(kEngineInputPointerUp, 200, 100, 1));
+        runtime.deliver();
+        CHECK(runtime.value(TJS_W(
+            "events.join(',') == 'down1,down3,click3,up2,down3,click3,up2,up0'")));
+    }
+    SECTION("a release preserves a press that the script has not queried") {
+        REQUIRE(runtime.queue(kEngineInputPointerDown, 200, 100, 2));
+        REQUIRE(runtime.queue(kEngineInputPointerUp, 200, 100, 2));
+        runtime.deliver();
+        CHECK(runtime.value(TJS_W("System.getKeyState(4, false)")) == 1);
+        CHECK(runtime.value(TJS_W("System.getKeyState(4, false)")) == 0);
+        CHECK(runtime.value(TJS_W("System.getKeyState(4)")) == 0);
+    }
+    CHECK(runtime.value(TJS_W("buttons()")) == 0);
 }
 
 TEST_CASE("host input follows window visibility and foreground changes",
