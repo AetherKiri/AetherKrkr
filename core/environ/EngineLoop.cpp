@@ -12,6 +12,7 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <utility>
 #include <spdlog/spdlog.h>
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -33,6 +34,7 @@
 #include "WindowIntf.h"
 #include "WindowImpl.h"
 #include "tvpinputdefs.h"
+#include "vkdefine.h"
 #include "EventIntf.h"
 
 // Forward declarations for functions used by the engine core
@@ -78,6 +80,46 @@ void TVPSetPostUpdateEvent(void (*f)()) { s_postUpdate = f; }
 // Async key/mouse state table — indexed by Windows VK code
 // Bit 0 = currently pressed, Bit 4 = was pressed since last query
 static tjs_uint8 s_scancode[0x200] = {};
+
+namespace {
+struct HostMouseButton {
+    tTVPMouseButton button;
+    uint16_t vk;
+    uint32_t flag;
+};
+
+constexpr HostMouseButton kMouseButtons[] = {
+    {mbLeft, VK_LBUTTON, TVP_SS_LEFT},
+    {mbRight, VK_RBUTTON, TVP_SS_RIGHT},
+    {mbMiddle, VK_MBUTTON, TVP_SS_MIDDLE},
+};
+
+const HostMouseButton& GetHostMouseButton(int32_t index) {
+    return kMouseButtons[index >= mbLeft && index <= mbMiddle ? index : mbLeft];
+}
+
+void SetCurrentMouseButtons(uint32_t buttons) {
+    for (const auto& mouse : kMouseButtons)
+        s_scancode[mouse.vk] = (s_scancode[mouse.vk] & ~1u) | ((buttons & mouse.flag) != 0);
+}
+
+// Several pointer events can reach the host before TJS gets to run. Give
+// each handler the button state at its own point in the event sequence.
+template <typename Event>
+class HostPointerEvent final : public Event {
+    const uint32_t buttons_;
+
+public:
+    template <typename... Args>
+    HostPointerEvent(uint32_t buttons, Args&&... args)
+        : Event(std::forward<Args>(args)...), buttons_(buttons) {}
+
+    void Deliver() const override {
+        SetCurrentMouseButtons(buttons_);
+        Event::Deliver();
+    }
+};
+} // namespace
 
 bool TVPGetKeyMouseAsyncState(tjs_uint keycode, bool getcurrent) {
     if (keycode >= sizeof(s_scancode) / sizeof(s_scancode[0]))
@@ -160,30 +202,20 @@ void EngineLoop::Tick(float delta) {
 }
 
 void EngineLoop::CompleteInputFrame() {
-    // Mouse-up and click are queued together.  Keep System.getKeyState(...,
-    // true) pressed while Application::Run() invokes those handlers, then
-    // release it before the next host input frame.  engine_api drives
-    // Application::Run() directly, so this cannot live only in Tick().
-    constexpr uint16_t mouse_vks[] = {0x01, 0x02, 0x04};
-    for (const uint16_t vk : mouse_vks) {
-        if ((pending_mouse_release_mask_ & (1u << vk)) != 0)
-            s_scancode[vk] &= ~1;
-    }
-    pending_mouse_release_mask_ = 0;
+    // The destination window may have closed and canceled queued events.
+    SetCurrentMouseButtons(active_mouse_shift_flags_);
 }
 
 void EngineLoop::ResetPointerState() {
     active_mouse_shift_flags_ = 0;
-    pending_mouse_release_mask_ = 0;
     suppress_next_left_click_ = false;
     last_mouse_down_x_ = 0;
     last_mouse_down_y_ = 0;
     last_click_time_ms_ = 0;
     last_click_x_ = 0;
     last_click_y_ = 0;
-    constexpr uint16_t mouse_vks[] = {0x01, 0x02, 0x04};
-    for (const uint16_t vk : mouse_vks)
-        s_scancode[vk] = 0;
+    for (const auto& mouse : kMouseButtons)
+        s_scancode[mouse.vk] = 0;
 }
 
 bool EngineLoop::StartupFrom(const std::string& path) {
@@ -286,35 +318,9 @@ void EngineLoop::HandlePointerDown(const EngineInputEvent& event) {
     if (win->GetForm())
         win->GetForm()->UpdateCursorPos(x, y);
 
-    // Map button index: 0=left, 1=right, 2=middle (matches tTVPMouseButton)
-    tTVPMouseButton mb = mbLeft;
-    if (event.button == 1)
-        mb = mbRight;
-    else if (event.button == 2)
-        mb = mbMiddle;
-
-    // Update scancode for mouse button async state
-    uint16_t vk = 0;
-    switch (mb) {
-        case mbLeft:   vk = 0x01; break; // VK_LBUTTON
-        case mbRight:  vk = 0x02; break; // VK_RBUTTON
-        case mbMiddle: vk = 0x04; break; // VK_MBUTTON
-        default: break;
-    }
-    if (vk < sizeof(s_scancode) / sizeof(s_scancode[0])) {
-        s_scancode[vk] = 0x11; // pressed + was-pressed
-        pending_mouse_release_mask_ &= ~(1u << vk);
-    }
-
-    // Combine mouse button state into shift flags
-    uint32_t button_flag = 0;
-    switch (mb) {
-        case mbLeft:   button_flag = TVP_SS_LEFT;   break;
-        case mbRight:  button_flag = TVP_SS_RIGHT;  break;
-        case mbMiddle: button_flag = TVP_SS_MIDDLE; break;
-        default: break;
-    }
-    active_mouse_shift_flags_ |= button_flag;
+    const auto& mouse = GetHostMouseButton(event.button);
+    s_scancode[mouse.vk] = 0x11; // pressed + was-pressed
+    active_mouse_shift_flags_ |= mouse.flag;
     const uint32_t flags = shift | active_mouse_shift_flags_;
 
     last_mouse_down_x_ = x;
@@ -324,7 +330,7 @@ void EngineLoop::HandlePointerDown(const EngineInputEvent& event) {
 
     // Windows sends WM_LBUTTONDBLCLK before the second WM_LBUTTONDOWN, and the
     // following WM_LBUTTONUP suppresses the normal click event.
-    if (mb == mbLeft && !IsTouchPointerEvent(event)) {
+    if (mouse.button == mbLeft && !IsTouchPointerEvent(event)) {
         const int64_t now = NowMs();
         const int32_t dx = x - last_click_x_;
         const int32_t dy = y - last_click_y_;
@@ -336,13 +342,14 @@ void EngineLoop::HandlePointerDown(const EngineInputEvent& event) {
             if (InputTraceEnabled()) {
                 spdlog::info("EngineLoop pointer double-click x={} y={}", x, y);
             }
-            TVPPostInputEvent(new tTVPOnDoubleClickInputEvent(win, x, y));
+            TVPPostInputEvent(new HostPointerEvent<tTVPOnDoubleClickInputEvent>(
+                active_mouse_shift_flags_, win, x, y));
             last_click_time_ms_ = 0;
         }
     }
 
-    TVPPostInputEvent(
-        new tTVPOnMouseDownInputEvent(win, x, y, mb, flags));
+    TVPPostInputEvent(new HostPointerEvent<tTVPOnMouseDownInputEvent>(
+        active_mouse_shift_flags_, win, x, y, mouse.button, flags));
 }
 
 void EngineLoop::HandlePointerMove(const EngineInputEvent& event) {
@@ -362,7 +369,8 @@ void EngineLoop::HandlePointerMove(const EngineInputEvent& event) {
                            event.pointer_id, x, y, shift);
 
     TVPPostInputEvent(
-        new tTVPOnMouseMoveInputEvent(win, x, y, shift),
+        new HostPointerEvent<tTVPOnMouseMoveInputEvent>(
+            active_mouse_shift_flags_, win, x, y, shift),
         TVP_EPT_REMOVE_POST);
 }
 
@@ -372,42 +380,21 @@ void EngineLoop::HandlePointerUp(const EngineInputEvent& event) {
 
     const tjs_int x = static_cast<tjs_int>(event.x);
     const tjs_int y = static_cast<tjs_int>(event.y);
-    uint32_t button_flag = 0;
 
     // Update cached cursor position for Layer.cursorX/cursorY queries
     if (win->GetForm())
         win->GetForm()->UpdateCursorPos(x, y);
 
-    tTVPMouseButton mb = mbLeft;
-    if (event.button == 1)
-        mb = mbRight;
-    else if (event.button == 2)
-        mb = mbMiddle;
-
-    switch (mb) {
-        case mbLeft:   button_flag = TVP_SS_LEFT;   break;
-        case mbRight:  button_flag = TVP_SS_RIGHT;  break;
-        case mbMiddle: button_flag = TVP_SS_MIDDLE; break;
-        default: break;
-    }
-    active_mouse_shift_flags_ &= ~button_flag;
+    const auto& mouse = GetHostMouseButton(event.button);
+    const uint32_t buttons_before_release = active_mouse_shift_flags_;
+    active_mouse_shift_flags_ &= ~mouse.flag;
     const uint32_t shift =
-        (ConvertModifiers(event.modifiers) & ~button_flag) |
+        (ConvertModifiers(event.modifiers) & ~mouse.flag) |
         active_mouse_shift_flags_;
-
-    // Defer scancode release until Application::Run has delivered the queued
-    // up/click events. Some KAG widgets query async mouse state in handlers.
-    uint16_t vk = 0;
-    switch (mb) {
-        case mbLeft:   vk = 0x01; break;
-        case mbRight:  vk = 0x02; break;
-        case mbMiddle: vk = 0x04; break;
-        default: break;
-    }
 
     // Match the existing AetherKiri path: click uses the mouse-down
     // coordinates before mouse-up releases transient button layers.
-    if (mb == mbLeft) {
+    if (mouse.button == mbLeft) {
         if (suppress_next_left_click_) {
             suppress_next_left_click_ = false;
         } else {
@@ -415,9 +402,8 @@ void EngineLoop::HandlePointerUp(const EngineInputEvent& event) {
                 spdlog::info("EngineLoop pointer click x={} y={}",
                              last_mouse_down_x_, last_mouse_down_y_);
             }
-            TVPPostInputEvent(
-                new tTVPOnClickInputEvent(win, last_mouse_down_x_,
-                                          last_mouse_down_y_));
+            TVPPostInputEvent(new HostPointerEvent<tTVPOnClickInputEvent>(
+                buttons_before_release, win, last_mouse_down_x_, last_mouse_down_y_));
             AETHER_INPUT_TRACE_LOG(
                 "EngineLoop click id=%d x=%d y=%d up=(%d,%d)",
                 event.pointer_id, last_mouse_down_x_, last_mouse_down_y_, x, y);
@@ -430,11 +416,8 @@ void EngineLoop::HandlePointerUp(const EngineInputEvent& event) {
     AETHER_INPUT_TRACE_LOG("EngineLoop up id=%d x=%d y=%d button=%u shift=%u",
                            event.pointer_id, x, y, event.button, shift);
 
-    TVPPostInputEvent(
-        new tTVPOnMouseUpInputEvent(win, x, y, mb, shift));
-
-    if (vk != 0)
-        pending_mouse_release_mask_ |= (1u << vk);
+    TVPPostInputEvent(new HostPointerEvent<tTVPOnMouseUpInputEvent>(
+        active_mouse_shift_flags_, win, x, y, mouse.button, shift));
 }
 
 void EngineLoop::HandlePointerScroll(const EngineInputEvent& event) {
@@ -455,8 +438,8 @@ void EngineLoop::HandlePointerScroll(const EngineInputEvent& event) {
         event.pointer_id, x, y, event.delta_y, delta, shift);
 
     if (delta != 0) {
-        TVPPostInputEvent(
-            new tTVPOnMouseWheelInputEvent(win, shift, delta, x, y));
+        TVPPostInputEvent(new HostPointerEvent<tTVPOnMouseWheelInputEvent>(
+            active_mouse_shift_flags_, win, shift, delta, x, y));
     }
 }
 
