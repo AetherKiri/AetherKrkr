@@ -1642,7 +1642,8 @@ static bool TVPIsPatchArchiveName(const std::string &name,
 
 static bool TVPMountArchiveAutoPaths(const ttstr &archivePath,
                                      bool priorityArchive,
-                                     const ttstr &description) {
+                                     const ttstr &description,
+                                     bool requireStartupScript = false) {
     tTVPArchive *arc = nullptr;
     try {
         arc = TVPOpenArchive(archivePath, true);
@@ -1654,6 +1655,10 @@ static bool TVPMountArchiveAutoPaths(const ttstr &archivePath,
     }
     if(!arc)
         return false;
+    if(requireStartupScript && !arc->IsExistent(TJS_W("startup.tjs"))) {
+        arc->Release();
+        return false;
+    }
 
     std::set<std::u16string, tTVPArchiveAutoPathDirectoryLess> dirPaths;
     dirPaths.insert(std::u16string());
@@ -1765,7 +1770,11 @@ void TVPAutoMountSiblingXP3Archives() {
         TVPAddImportantLog(TJS_W("(info) Enabled loose KAG Project resource overrides"));
     }
 
-    std::vector<std::string> xp3Names;
+    struct SiblingArchive {
+        std::string name;
+        bool requireStartupScript;
+    };
+    std::vector<SiblingArchive> siblings;
 
     DIR *dirp = opendir(parentPath.c_str());
     if(!dirp) {
@@ -1781,53 +1790,61 @@ void TVPAutoMountSiblingXP3Archives() {
                                 std::filesystem::u8path(name);
         std::error_code error;
         if(!std::filesystem::is_regular_file(nativePath, error)) continue;
-        if(TVPLowerASCII(nativePath.extension().u8string()) != ".xp3") {
-            // Some packages keep an ordinary XP3 in a .bin/.dat file.
-            // Probe only the header, rather than scanning arbitrary sibling
-            // executables for bound archives or trusting their extension.
-            static constexpr unsigned char signature[] = {
+        const auto extension = TVPLowerASCII(nativePath.extension().u8string());
+        bool requireStartupScript = false;
+        if(extension != ".xp3") {
+            static constexpr unsigned char xp3[] = {
                 'X', 'P', '3', '\r', '\n', ' ', '\n', 0x1a, 0x8b, 0x67, 1};
-            unsigned char header[sizeof(signature)];
+            static constexpr unsigned char sevenZip[] = {'7', 'z', 0xbc, 0xaf, 0x27, 0x1c};
+            unsigned char header[sizeof(xp3)];
             std::ifstream input(nativePath, std::ios::binary);
-            if(!input.read(reinterpret_cast<char *>(header), sizeof(header)) ||
-               std::memcmp(header, signature, sizeof(signature)) != 0)
+            if(!input.read(reinterpret_cast<char *>(header), sizeof(header)))
                 continue;
+            if(std::memcmp(header, xp3, sizeof(xp3)) != 0) {
+                if((extension != ".bin" && extension != ".dat") ||
+                   std::memcmp(header, sevenZip, sizeof(sevenZip)) != 0)
+                    continue;
+                // A repacked project may sit beside the selected patch.xp3.
+                // A generic 7z data file must supply the root startup script
+                // before any of its contents enter the game's search path.
+                requireStartupScript = true;
+            }
         }
 
-        xp3Names.push_back(name);
+        siblings.push_back({name, requireStartupScript});
     }
     closedir(dirp);
 
-    std::sort(xp3Names.begin(), xp3Names.end(),
-              [](const std::string &a, const std::string &b) {
+    std::sort(siblings.begin(), siblings.end(),
+              [](const SiblingArchive &a, const SiblingArchive &b) {
                   int aSequence = 0;
                   int bSequence = 0;
                   const bool aPatch =
-                      TVPIsPatchArchiveName(a, &aSequence);
+                      TVPIsPatchArchiveName(a.name, &aSequence);
                   const bool bPatch =
-                      TVPIsPatchArchiveName(b, &bSequence);
+                      TVPIsPatchArchiveName(b.name, &bSequence);
                   if(aPatch != bPatch)
                       return !aPatch;
                   if(aPatch && aSequence != bSequence)
                       return aSequence < bSequence;
-                  return TVPLowerASCII(a) < TVPLowerASCII(b);
+                  return TVPLowerASCII(a.name) < TVPLowerASCII(b.name);
               });
 
-    if(xp3Names.empty()) {
+    if(siblings.empty()) {
         TVPAddImportantLog(TJS_W("(info) No sibling XP3 archives found"));
     }
 
-    for(const auto &xp3Name : xp3Names) {
+    for(const auto &sibling : siblings) {
         if(archiveProject &&
-           TVPLowerASCII(xp3Name) ==
+           TVPLowerASCII(sibling.name) ==
                TVPLowerASCII(projBaseName.AsStdString())) {
             continue;
         }
-        const bool priorityArchive = TVPIsPatchArchiveName(xp3Name);
-        ttstr archivePath = parentStoragePath + ttstr(xp3Name.c_str());
+        const bool priorityArchive = TVPIsPatchArchiveName(sibling.name);
+        ttstr archivePath = parentStoragePath + ttstr(sibling.name.c_str());
         archivePath = TVPNormalizeStorageName(archivePath);
         TVPMountArchiveAutoPaths(
-            archivePath, priorityArchive, TJS_W("sibling"));
+            archivePath, priorityArchive, TJS_W("sibling"), sibling.requireStartupScript);
     }
 
     if(archiveProject) {

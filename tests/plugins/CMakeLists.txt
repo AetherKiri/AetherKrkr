@@ -87,7 +87,8 @@ catch_discover_tests(motionplayer-dll)
 add_executable(startup-script-contract main.cpp startup-script.cpp sibling-archives.cpp
     windowex-lifecycle.cpp
     ${_ENGINE_API_TEXT_TRANSFORM_SOURCE})
-target_link_libraries(startup-script-contract PRIVATE Catch2::Catch2 krkr2core
+find_package(LibArchive REQUIRED)
+target_link_libraries(startup-script-contract PRIVATE Catch2::Catch2 krkr2core LibArchive::LibArchive
     ${_KRKR2PLUGIN_LINK_ITEM})
 catch_discover_tests(startup-script-contract)
 
