@@ -30,6 +30,9 @@ enum EngineInputEventType : uint32_t {
     kEngineInputBack         = 8,
 };
 
+// Mirrors ENGINE_INPUT_MODIFIER_POINTER_CANCEL in engine_api.h.
+inline constexpr int32_t kEngineInputPointerCancel = 1 << 30;
+
 /**
  * Lightweight input event structure used to pass events from engine_api
  * into the core engine loop. This avoids a dependency on engine_api.h.

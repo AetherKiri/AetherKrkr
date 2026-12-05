@@ -392,12 +392,14 @@ void EngineLoop::HandlePointerUp(const EngineInputEvent& event) {
         (ConvertModifiers(event.modifiers) & ~mouse.flag) |
         active_mouse_shift_flags_;
 
+    const bool cancelled = (event.modifiers & kEngineInputPointerCancel) != 0;
+
     // Match the existing AetherKiri path: click uses the mouse-down
     // coordinates before mouse-up releases transient button layers.
     if (mouse.button == mbLeft) {
-        if (suppress_next_left_click_) {
-            suppress_next_left_click_ = false;
-        } else {
+        if (cancelled) {
+            last_click_time_ms_ = 0;
+        } else if (!suppress_next_left_click_) {
             if (InputTraceEnabled()) {
                 spdlog::info("EngineLoop pointer click x={} y={}",
                              last_mouse_down_x_, last_mouse_down_y_);
@@ -411,6 +413,7 @@ void EngineLoop::HandlePointerUp(const EngineInputEvent& event) {
             last_click_x_ = x;
             last_click_y_ = y;
         }
+        suppress_next_left_click_ = false;
     }
 
     AETHER_INPUT_TRACE_LOG("EngineLoop up id=%d x=%d y=%d button=%u shift=%u",

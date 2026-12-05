@@ -71,12 +71,15 @@ public:
         TVPScriptEngine->EvalExpression(expression, &result);
         return result.AsInteger();
     }
-    bool queue(uint32_t type, int x = 200, int y = 100, int button = 0) {
+    bool queue(uint32_t type, int x = 200, int y = 100, int button = 0,
+               int modifiers = 0, int pointer = 0) {
         EngineInputEvent event;
         event.type = type;
         event.x = x;
         event.y = y;
         event.button = button;
+        event.modifiers = modifiers;
+        event.pointer_id = pointer;
         event.delta_y = 1;
         event.key_code = 65;
         event.unicode_codepoint = 0x4e2d;
@@ -147,6 +150,21 @@ TEST_CASE("mouse handlers observe button state in delivery order", "[input][wind
         runtime.deliver();
         CHECK(runtime.value(TJS_W(
             "events.join(',') == 'down1,down3,click3,up2,down3,click3,up2,up0'")));
+    }
+    SECTION("a cancelled virtual pointer releases its button without clicking") {
+        constexpr int pointer_cancel = 1 << 30;
+        constexpr int virtual_pointer = 165535;
+        REQUIRE(runtime.queue(kEngineInputPointerDown, 200, 100, 1));
+        REQUIRE(runtime.queue(kEngineInputPointerDown, 200, 100, 0, 0,
+                              virtual_pointer));
+        REQUIRE(runtime.queue(kEngineInputPointerUp, 200, 100, 0, pointer_cancel,
+                              virtual_pointer));
+        REQUIRE(runtime.queue(kEngineInputPointerDown, 200, 100));
+        REQUIRE(runtime.queue(kEngineInputPointerUp, 200, 100));
+        REQUIRE(runtime.queue(kEngineInputPointerUp, 200, 100, 1));
+        runtime.deliver();
+        CHECK(runtime.value(TJS_W(
+            "events.join(',') == 'down2,down3,up2,down3,click3,up2,up0'")));
     }
     SECTION("a release preserves a press that the script has not queried") {
         REQUIRE(runtime.queue(kEngineInputPointerDown, 200, 100, 2));
