@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include "DrawDevice.h"
+#include "HostWindow.h"
 #include "MsgIntf.h"
 #include "LayerIntf.h"
 #include "LayerManager.h"
@@ -52,6 +53,30 @@ tTVPDrawDevice::~tTVPDrawDevice() {
 //---------------------------------------------------------------------------
 
 //---------------------------------------------------------------------------
+tTVPRect tTVPDrawDevice::GetInputViewport(tjs_int primary_width,
+                                         tjs_int primary_height) const {
+    tTVPRect published;
+    if(TVPHostGetPublishedFrameInputRect(Window, published))
+        return published;
+    if(ViewportValid && ViewportRect.get_width() > 0 && ViewportRect.get_height() > 0)
+        return ViewportRect;
+    if(DestRect.get_width() > 0 && DestRect.get_height() > 0)
+        return DestRect;
+    if(WinWidth > 0 && WinHeight > 0)
+        return tTVPRect(0, 0, WinWidth, WinHeight);
+#if defined(KRKR_ENABLE_GPU_BRIDGE)
+    auto &egl = krkr::GetEngineEGLContext();
+    if(egl.IsValid()) {
+        const auto width = egl.HasIOSurface() ? egl.GetIOSurfaceWidth() : egl.GetWidth();
+        const auto height = egl.HasIOSurface() ? egl.GetIOSurfaceHeight() : egl.GetHeight();
+        if(width > 0 && height > 0)
+            return tTVPRect(0, 0, static_cast<tjs_int>(width), static_cast<tjs_int>(height));
+    }
+#endif
+    return tTVPRect(0, 0, primary_width, primary_height);
+}
+
+//---------------------------------------------------------------------------
 bool tTVPDrawDevice::TransformToPrimaryLayerManager(tjs_int &x, tjs_int &y) {
     iTVPLayerManager *manager = GetLayerManagerAt(PrimaryLayerManagerIndex);
     if(!manager)
@@ -64,60 +89,22 @@ bool tTVPDrawDevice::TransformToPrimaryLayerManager(tjs_int &x, tjs_int &y) {
             return false;
     }
 
-    // Determine the source coordinate space.
-    // Priority: ViewportRect > DestRect > WinWidth/WinHeight > EGL surface > primary layer size
-    tjs_int src_left, src_top, src_w, src_h;
-    if (ViewportValid && ViewportRect.get_width() > 0 && ViewportRect.get_height() > 0) {
-        // Use the explicit viewport set by UpdateDrawBuffer (most reliable)
-        src_left = ViewportRect.left;
-        src_top  = ViewportRect.top;
-        src_w    = ViewportRect.get_width();
-        src_h    = ViewportRect.get_height();
-    } else {
-        src_left = DestRect.left;
-        src_top  = DestRect.top;
-        src_w    = DestRect.get_width();
-        src_h    = DestRect.get_height();
-    }
-    if(src_w <= 0 || src_h <= 0) {
-        src_left = 0;
-        src_top  = 0;
-        if(WinWidth > 0 && WinHeight > 0) {
-            src_w = WinWidth;
-            src_h = WinHeight;
-        } else {
-#if defined(KRKR_ENABLE_GPU_BRIDGE)
-            auto& egl = krkr::GetEngineEGLContext();
-            if(egl.IsValid()) {
-                if(egl.HasIOSurface()) {
-                    src_w = static_cast<tjs_int>(egl.GetIOSurfaceWidth());
-                    src_h = static_cast<tjs_int>(egl.GetIOSurfaceHeight());
-                } else {
-                    src_w = static_cast<tjs_int>(egl.GetWidth());
-                    src_h = static_cast<tjs_int>(egl.GetHeight());
-                }
-            }
-#endif
-            if(src_w <= 0 || src_h <= 0) {
-                src_w = pl_w;
-                src_h = pl_h;
-            }
-        }
-    }
+    const auto viewport = GetInputViewport(pl_w, pl_h);
+    const auto src_w = viewport.get_width();
+    const auto src_h = viewport.get_height();
 
     const tjs_int original_x = x;
     const tjs_int original_y = y;
 
-    // Map from source (surface) coordinates to primary layer coordinates
-    x = src_w ? ((x - src_left) * pl_w / src_w) : 0;
-    y = src_h ? ((y - src_top)  * pl_h / src_h) : 0;
+    x = src_w ? ((x - viewport.left) * pl_w / src_w) : 0;
+    y = src_h ? ((y - viewport.top) * pl_h / src_h) : 0;
 
     static bool input_trace_enabled =
         std::getenv("AETHERKIRI_INPUT_TRACE") != nullptr;
     if(input_trace_enabled) {
         spdlog::info("DrawDevice input map in=({}, {}) src=({}, {}, {}x{}) "
                      "primary={}x{} out=({}, {})",
-                     original_x, original_y, src_left, src_top, src_w, src_h,
+                     original_x, original_y, viewport.left, viewport.top, src_w, src_h,
                      pl_w, pl_h, x, y);
     }
 
@@ -138,50 +125,9 @@ bool tTVPDrawDevice::TransformFromPrimaryLayerManager(tjs_int &x, tjs_int &y) {
             return false;
     }
 
-    // Determine destination coordinate space (same fallback as Transform-To)
-    tjs_int dst_left, dst_top, dst_w, dst_h;
-    if (ViewportValid && ViewportRect.get_width() > 0 && ViewportRect.get_height() > 0) {
-        dst_left = ViewportRect.left;
-        dst_top  = ViewportRect.top;
-        dst_w    = ViewportRect.get_width();
-        dst_h    = ViewportRect.get_height();
-    } else {
-        dst_left = DestRect.left;
-        dst_top  = DestRect.top;
-        dst_w    = DestRect.get_width();
-        dst_h    = DestRect.get_height();
-    }
-    if(dst_w <= 0 || dst_h <= 0) {
-        dst_left = 0;
-        dst_top  = 0;
-        if(WinWidth > 0 && WinHeight > 0) {
-            dst_w = WinWidth;
-            dst_h = WinHeight;
-        } else {
-#if defined(KRKR_ENABLE_GPU_BRIDGE)
-            auto& egl = krkr::GetEngineEGLContext();
-            if(egl.IsValid()) {
-                if(egl.HasIOSurface()) {
-                    dst_w = static_cast<tjs_int>(egl.GetIOSurfaceWidth());
-                    dst_h = static_cast<tjs_int>(egl.GetIOSurfaceHeight());
-                } else {
-                    dst_w = static_cast<tjs_int>(egl.GetWidth());
-                    dst_h = static_cast<tjs_int>(egl.GetHeight());
-                }
-            }
-#endif
-            if(dst_w <= 0 || dst_h <= 0) {
-                dst_w = pl_w;
-                dst_h = pl_h;
-            }
-        }
-    }
-
-    // Map from primary layer coordinates to destination (surface) coordinates
-    x = pl_w ? (x * dst_w / pl_w) : 0;
-    y = pl_h ? (y * dst_h / pl_h) : 0;
-    x += dst_left;
-    y += dst_top;
+    const auto viewport = GetInputViewport(pl_w, pl_h);
+    x = viewport.left + (pl_w ? (x * viewport.get_width() / pl_w) : 0);
+    y = viewport.top + (pl_h ? (y * viewport.get_height() / pl_h) : 0);
     return true;
 }
 //---------------------------------------------------------------------------
@@ -199,48 +145,11 @@ bool tTVPDrawDevice::TransformToPrimaryLayerManager(tjs_real &x, tjs_real &y) {
             return false;
     }
 
-    // Determine source coordinate space (same fallback chain as tjs_int version)
-    tjs_real src_left, src_top, src_w, src_h;
-    if (ViewportValid && ViewportRect.get_width() > 0 && ViewportRect.get_height() > 0) {
-        src_left = static_cast<tjs_real>(ViewportRect.left);
-        src_top  = static_cast<tjs_real>(ViewportRect.top);
-        src_w    = static_cast<tjs_real>(ViewportRect.get_width());
-        src_h    = static_cast<tjs_real>(ViewportRect.get_height());
-    } else {
-        src_left = static_cast<tjs_real>(DestRect.left);
-        src_top  = static_cast<tjs_real>(DestRect.top);
-        src_w    = static_cast<tjs_real>(DestRect.get_width());
-        src_h    = static_cast<tjs_real>(DestRect.get_height());
-    }
-    if(src_w <= 0.0 || src_h <= 0.0) {
-        src_left = 0.0;
-        src_top  = 0.0;
-        if(WinWidth > 0 && WinHeight > 0) {
-            src_w = static_cast<tjs_real>(WinWidth);
-            src_h = static_cast<tjs_real>(WinHeight);
-        } else {
-#if defined(KRKR_ENABLE_GPU_BRIDGE)
-            auto& egl = krkr::GetEngineEGLContext();
-            if(egl.IsValid()) {
-                if(egl.HasIOSurface()) {
-                    src_w = static_cast<tjs_real>(egl.GetIOSurfaceWidth());
-                    src_h = static_cast<tjs_real>(egl.GetIOSurfaceHeight());
-                } else {
-                    src_w = static_cast<tjs_real>(egl.GetWidth());
-                    src_h = static_cast<tjs_real>(egl.GetHeight());
-                }
-            }
-#endif
-            if(src_w <= 0.0 || src_h <= 0.0) {
-                src_w = static_cast<tjs_real>(pl_w);
-                src_h = static_cast<tjs_real>(pl_h);
-            }
-        }
-    }
-
-    // Map from source (surface) coordinates to primary layer coordinates
-    x = src_w > 0.0 ? ((x - src_left) * pl_w / src_w) : 0.0;
-    y = src_h > 0.0 ? ((y - src_top)  * pl_h / src_h) : 0.0;
+    const auto viewport = GetInputViewport(pl_w, pl_h);
+    const auto src_w = viewport.get_width();
+    const auto src_h = viewport.get_height();
+    x = src_w > 0 ? ((x - viewport.left) * pl_w / src_w) : 0.0;
+    y = src_h > 0 ? ((y - viewport.top) * pl_h / src_h) : 0.0;
 
     return true;
 }

@@ -546,6 +546,8 @@ protected:
     tjs_int LockedWidth = 0, LockedHeight = 0;
     tTVPRect ClipRect; //!< クリッピング矩形
 
+    tTVPRect GetInputViewport(tjs_int primary_width, tjs_int primary_height) const;
+
 protected:
     tTVPDrawDevice(); //!< コンストラクタ
 protected:
