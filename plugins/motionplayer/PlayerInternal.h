@@ -2158,6 +2158,14 @@ namespace internal {
                 if(auto pd = psbDictionaryValue(content, "prt")) {
                     int pm = static_cast<int>(
                         psbDictionaryNumber(pd, "mask").value_or(0));
+                    const auto readMaximum = [&](const char *key,
+                                                 const char *legacyKey,
+                                                 double &value) {
+                        if(auto maximum = psbDictionaryNumber(pd, key))
+                            value = *maximum;
+                        else if(auto legacy = psbDictionaryNumber(pd, legacyKey))
+                            value = *legacy;
+                    };
                     if(pm & 0x1) {
                         if(auto v = psbDictionaryNumber(pd, "trigger"))
                             state.prtTrigger = static_cast<int>(*v);
@@ -2165,26 +2173,22 @@ namespace internal {
                     if(pm & 0x2) {
                         if(auto v = psbDictionaryNumber(pd, "fmin"))
                             state.prtFmin = *v;
-                        if(auto v = psbDictionaryNumber(pd, "f"))
-                            state.prtF = *v;
+                        readMaximum("fmax", "f", state.prtF);
                     }
                     if(pm & 0x4) {
                         if(auto v = psbDictionaryNumber(pd, "vmin"))
                             state.prtVmin = *v;
-                        if(auto v = psbDictionaryNumber(pd, "v"))
-                            state.prtV = *v;
+                        readMaximum("vmax", "v", state.prtV);
                     }
                     if(pm & 0x8) {
                         if(auto v = psbDictionaryNumber(pd, "amin"))
                             state.prtAmin = *v;
-                        if(auto v = psbDictionaryNumber(pd, "a"))
-                            state.prtA = *v;
+                        readMaximum("amax", "a", state.prtA);
                     }
                     if(pm & 0x10) {
                         if(auto v = psbDictionaryNumber(pd, "zmin"))
                             state.prtZmin = *v;
-                        if(auto v = psbDictionaryNumber(pd, "z"))
-                            state.prtZ = *v;
+                        readMaximum("zmax", "z", state.prtZ);
                     }
                     if(pm & 0x20) {
                         if(auto v = psbDictionaryNumber(pd, "range"))

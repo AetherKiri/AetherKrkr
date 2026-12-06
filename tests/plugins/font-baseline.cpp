@@ -52,6 +52,16 @@ TEST_CASE("top-aligned text keeps negative ink and outlines inside its clip") {
     CHECK(krkr::font::ClampTextOriginToClipTop(8, -4, 0, 3) == 8);
 }
 
+TEST_CASE("padded glyph tiles preserve the same baseline as the settled line") {
+    for(int padding : {0, 1, 2}) {
+        const int tile = krkr::font::ClampTextOriginToClipTop(5, -6, padding, 0);
+        const int line = krkr::font::ClampTextOriginToClipTop(135, -6, padding, 0);
+        CHECK(tile + 130 == line);
+    }
+    CHECK(krkr::font::ClampTextOriginToClipTop(3, -6, 1, 3) == 10);
+    CHECK(krkr::font::ClampTextOriginToClipTop(-1, -6, 1, 0) == -1);
+}
+
 TEST_CASE("text shadow top padding accounts for blur and vertical offset") {
     CHECK(krkr::font::ComputeTextShadowTopPadding(0, 4, -3) == 0);
     CHECK(krkr::font::ComputeTextShadowTopPadding(255, 0, 2) == 0);

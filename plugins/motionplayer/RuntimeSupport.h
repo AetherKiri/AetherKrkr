@@ -494,6 +494,7 @@ namespace motion::detail {
             std::shared_ptr<MotionSnapshot> sourceMotion;
             bool hasOwnSource = false;
             bool groupOnly = false;
+            bool sourceStencil = false;
             // Legacy op-5 stencil containers can omit an explicit mask list.
             // Their first authored child branch is both visible artwork and
             // the alpha base for the remaining branches.
@@ -542,6 +543,7 @@ namespace motion::detail {
             std::shared_ptr<MotionSnapshot> sourceMotion;
             bool hasOwnSource = false;
             bool groupOnly = false;
+            bool sourceStencil = false;
             bool implicitVisibleStencilGroup = false;
             bool implicitVisibleStencilBase = false;
             int implicitVisibleStencilGroupNodeIndex = -1;

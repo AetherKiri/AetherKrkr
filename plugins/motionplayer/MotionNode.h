@@ -339,6 +339,7 @@ namespace motion::detail {
         // (particleChildren replaced by particleArrayVar above — TJS Array)
         int particleType = 0;          // node+2164: particle subtype
         int particleMaxNum = 0;        // node+2168: max particle count
+        std::vector<std::string> particleMotionList;
         // Binary: node+2192 is a SINGLE field used as both "accel ratio" (decay
         // factor in exponential velocity mode) and "camera damping" (copied to
         // child player). PSB key: "particleAccelRatio". See sub_6BF0DC.
