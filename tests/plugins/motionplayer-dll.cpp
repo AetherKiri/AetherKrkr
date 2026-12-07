@@ -2213,43 +2213,60 @@ TEST_CASE("motionplayer repaints a caller-cleared layer on consecutive draws") {
     tTJSVariant target(surface, surface);
     surface->Release();
 
-    auto pixels = std::make_shared<PSB::PSBResource>();
-    pixels->data = { 32, 64, 96, 255, 32, 64, 96, 255,
-                     32, 64, 96, 255, 32, 64, 96, 255 };
-    auto icon = std::make_shared<PSB::PSBDictionary>();
-    icon->emplace("width", std::make_shared<PSB::PSBNumber>(2));
-    icon->emplace("height", std::make_shared<PSB::PSBNumber>(2));
-    icon->emplace("pixel", pixels);
     auto icons = std::make_shared<PSB::PSBDictionary>();
-    icons->emplace("sprite", icon);
     auto group = std::make_shared<PSB::PSBDictionary>();
     group->emplace("icon", icons);
     auto sources = std::make_shared<PSB::PSBDictionary>();
     sources->emplace("tex", group);
     auto root = std::make_shared<PSB::PSBDictionary>();
     root->emplace("source", sources);
-    auto content = std::make_shared<PSB::PSBDictionary>();
-    content->emplace("src", std::make_shared<PSB::PSBString>("src/tex/sprite"));
-    auto frame = std::make_shared<PSB::PSBDictionary>();
-    frame->emplace("type", std::make_shared<PSB::PSBNumber>(2));
-    frame->emplace("content", content);
-    auto frames = std::make_shared<PSB::PSBList>(1);
-    frames->push_back(frame);
-    auto layer = std::make_shared<PSB::PSBDictionary>();
-    layer->emplace("label", std::make_shared<PSB::PSBString>("image"));
-    layer->emplace("type", std::make_shared<PSB::PSBNumber>(0));
-    layer->emplace("frameList", frames);
     auto snapshot = std::make_shared<motion::detail::MotionSnapshot>();
     snapshot->path = "unit/cleared-surface.mtn";
     snapshot->root = root;
     snapshot->width = snapshot->height = 2;
-    snapshot->resourcesByPath.emplace("source/tex/icon/sprite/pixel", pixels);
     snapshot->mainTimelineLabels = { "show" };
     auto &clip = snapshot->clipsByLabel["show"];
     clip.label = "show";
     clip.totalFrames = 2.0;
     clip.selfSyncTime = 1.0;
-    clip.orderedLayers.push_back(layer);
+    auto makeImageLayer = [&](const std::string &name, int type,
+                              const std::vector<uint8_t> &rgba) {
+        auto data = std::make_shared<PSB::PSBResource>();
+        data->data.assign(rgba.begin(), rgba.end());
+        auto entry = std::make_shared<PSB::PSBDictionary>();
+        entry->emplace("width", std::make_shared<PSB::PSBNumber>(2));
+        entry->emplace("height", std::make_shared<PSB::PSBNumber>(2));
+        entry->emplace("pixel", data);
+        icons->emplace(name, entry);
+        snapshot->resourcesByPath["source/tex/icon/" + name + "/pixel"] = data;
+        auto source = std::make_shared<PSB::PSBDictionary>();
+        source->emplace("src", std::make_shared<PSB::PSBString>("src/tex/" + name));
+        auto key = std::make_shared<PSB::PSBDictionary>();
+        key->emplace("type", std::make_shared<PSB::PSBNumber>(2));
+        key->emplace("content", source);
+        auto keys = std::make_shared<PSB::PSBList>(1);
+        keys->push_back(key);
+        auto result = std::make_shared<PSB::PSBDictionary>();
+        result->emplace("type", std::make_shared<PSB::PSBNumber>(type));
+        result->emplace("label", std::make_shared<PSB::PSBString>(name));
+        result->emplace("frameList", keys);
+        return result;
+    };
+    clip.orderedLayers.push_back(makeImageLayer("sprite", 0, {
+        32,64,96,255, 32,64,96,255, 32,64,96,255, 32,64,96,255}));
+
+    const bool withSourceStencil = GENERATE(false, true);
+    if(withSourceStencil) {
+        auto mask = makeImageLayer("mask", 12, {
+            255,0,255,255, 255,0,255,255, 0,0,0,0, 0,0,0,0});
+        auto child = makeImageLayer("ink", 0, {
+            255,255,255,255, 0,0,0,0, 255,255,255,255, 0,0,0,0});
+        auto children = std::make_shared<PSB::PSBList>(1);
+        children->push_back(child);
+        mask->emplace("children", children);
+        mask->emplace("stencilType", std::make_shared<PSB::PSBNumber>(1));
+        clip.orderedLayers.push_back(mask);
+    }
 
     motion::Player player;
     player.loadFromSnapshot(snapshot);
@@ -2263,6 +2280,16 @@ TEST_CASE("motionplayer repaints a caller-cleared layer on consecutive draws") {
         if(i >= 2) player.frameProgress(0.5);
         REQUIRE(motion::PlayerTestAccess::renderLayer(player, surface));
         CHECK((surface->layer.GetMainImage()->GetPoint(0, 0) >> 24) == 255);
+        if(withSourceStencil) {
+            const auto *bitmap = surface->layer.GetMainImage();
+            // The top-left pixel is the only overlap. The mask's magenta
+            // and the unclipped part of the white child must stay invisible.
+            CHECK((bitmap->GetPoint(0, 0) & 0xfff8f8f8u) == 0xfff8f8f8u);
+            const auto background = bitmap->GetPoint(1, 1);
+            CHECK((background & 0x00f0f0f0u) == 0x00103050u);
+            CHECK(bitmap->GetPoint(1, 0) == background);
+            CHECK(bitmap->GetPoint(0, 1) == background);
+        }
     }
     CHECK_FALSE(player.getAllplaying());
 }
@@ -2719,6 +2746,87 @@ TEST_CASE("motionplayer combines E-mote source groups with icon names") {
     motion::internal::FrameContentState blankState;
     motion::internal::mergeFrameContent(blankContent, blankState, 0);
     REQUIRE(blankState.src == "blank/64:32:12:8");
+}
+
+TEST_CASE("one-shot particles play their authored clip after the emitter closes") {
+    ensurePluginRuntime();
+    ncbAutoRegister::LoadModule(TJS_W("motionplayer.dll"));
+    using PSB::PSBDictionary;
+    using PSB::PSBList;
+    using PSB::PSBNumber;
+    using PSB::PSBString;
+    const auto makeLayer = [](int type, const char *name, int duration,
+                              std::shared_ptr<PSBDictionary> content) {
+        auto start = std::make_shared<PSBDictionary>();
+        start->emplace("time", std::make_shared<PSBNumber>(0));
+        start->emplace("type", std::make_shared<PSBNumber>(2));
+        start->emplace("content", content);
+        auto end = std::make_shared<PSBDictionary>();
+        end->emplace("time", std::make_shared<PSBNumber>(duration));
+        end->emplace("type", std::make_shared<PSBNumber>(0));
+        auto frames = std::make_shared<PSBList>(2);
+        frames->push_back(start);
+        frames->push_back(end);
+        auto layer = std::make_shared<PSBDictionary>();
+        layer->emplace("label", std::make_shared<PSBString>(name));
+        layer->emplace("type", std::make_shared<PSBNumber>(type));
+        layer->emplace("frameList", frames);
+        return layer;
+    };
+
+    auto burst = std::make_shared<PSBDictionary>();
+    burst->emplace("mask", std::make_shared<PSBNumber>(3));
+    burst->emplace("trigger", std::make_shared<PSBNumber>(1));
+    burst->emplace("fmin", std::make_shared<PSBNumber>(1));
+    burst->emplace("fmax", std::make_shared<PSBNumber>(1));
+    auto particle = std::make_shared<PSBDictionary>();
+    particle->emplace("mask", std::make_shared<PSBNumber>(0x100001));
+    particle->emplace("src", std::make_shared<PSBString>("particle/point"));
+    particle->emplace("prt", burst);
+    auto emitter = makeLayer(4, "burst", 5, particle);
+    auto choices = std::make_shared<PSBList>(1);
+    choices->push_back(std::make_shared<PSBString>("motion/cast/portrait"));
+    emitter->emplace("particleMotionList", choices);
+    emitter->emplace("particleMaxNum", std::make_shared<PSBNumber>(1));
+    auto image = std::make_shared<PSBDictionary>();
+    image->emplace("mask", std::make_shared<PSBNumber>(1));
+    image->emplace("src", std::make_shared<PSBString>("blank/16:16:8:8"));
+
+    auto snapshot = std::make_shared<motion::detail::MotionSnapshot>();
+    snapshot->path = "unit/burst.mtn";
+    auto addClip = [&](const char *label, std::shared_ptr<PSBDictionary> layer) {
+        auto &clip = snapshot->clipsByLabel[label];
+        clip.owner = "cast";
+        clip.label = label;
+        clip.totalFrames = clip.selfSyncTime = 30.0;
+        clip.orderedLayers.push_back(layer);
+        snapshot->clipsByOwnerAndLabel["cast"][label] = clip;
+        snapshot->mainTimelineLabels.push_back(label);
+        snapshot->timelineTotalFrames[label] = clip.totalFrames;
+    };
+    addClip("main", emitter);
+    addClip("portrait", makeLayer(0, "art", 30, image));
+    motion::Player player;
+    player.setChara(TJS_W("cast"));
+    player.loadFromSnapshot(snapshot);
+    REQUIRE(player.playMotionLike_0x6B2284(TJS_W("main"), motion::PlayFlagForce));
+    auto &runtime = motion::PlayerTestAccess::evaluateLayers(player);
+    REQUIRE(runtime.nodes.size() == 2);
+    auto &node = runtime.nodes[1];
+    CHECK(node.activeSlot().prtF == 1.0);
+    REQUIRE(node.getParticleCount() == 1);
+    auto *child = node.getParticleChild(0);
+    REQUIRE(child);
+    CHECK(child->getMotion() == TJS_W("portrait"));
+    runtime.drawAffineMatrix[4] = 80.0;
+    runtime.drawAffineMatrix[5] = 45.0;
+    player.frameProgress(6.0);
+    motion::PlayerTestAccess::evaluateLayers(player);
+    REQUIRE(node.getParticleCount() == 1);
+    CHECK(node.getParticleChild(0) == child);
+    CHECK(motion::PlayerTestAccess::evaluatedTime(*child) > 0.0);
+    CHECK(motion::PlayerTestAccess::evaluateLayers(*child).drawAffineMatrix ==
+          runtime.drawAffineMatrix);
 }
 
 #if defined(AETHERKIRI_EXPECT_INTERNAL_EMOTE)

@@ -40,6 +40,10 @@ inline int ComputeGlyphOriginY(int lineBaseline, int glyphBearingY) {
 // and its outline to remain visible.
 inline int ClampTextOriginToClipTop(int originY, int glyphTop,
                                    int outlineWidth, int clipTop) {
+    // An inset origin is an explicit baseline shared by the glyph and its
+    // shadow. Keep it stable when text moves from a glyph tile to a line.
+    if(originY != clipTop)
+        return originY;
     const int inkTop = originY + glyphTop - std::max(0, outlineWidth);
     return inkTop < clipTop ? originY + (clipTop - inkTop) : originY;
 }

@@ -540,6 +540,7 @@ namespace motion {
                                         int canvasWidth, int canvasHeight,
                                         bool skipUpdate);
         void ensureNodeTreeBuilt();
+        int cyclicMotionDepth() const;
         Player *findLayerNodeForQuery(const std::string &key,
                                       int &nodeIndex);
         void syncVariableKeysFromActiveMotion();

@@ -2998,33 +2998,8 @@ namespace motion {
                 // eventually exhausts memory.  Keep the resolved child (so
                 // queries retain the same shape), but do not traverse a
                 // cyclic ownership edge.
-                bool cyclicMotionOwnership = false;
-                int ownershipDepth = 0;
-                for(const Player *ancestor = child._motionParentPlayer;
-                    ancestor; ancestor = ancestor->_motionParentPlayer) {
-                    ++ownershipDepth;
-                    if(child._runtime && ancestor->_runtime &&
-                       child._runtime->activeMotion &&
-                       ancestor->_runtime->activeMotion &&
-                       sameMotionOwnershipIdentity(
-                           child._runtime->activeMotion->path,
-                           child._chara, child._motionKey,
-                           ancestor->_runtime->activeMotion->path,
-                           ancestor->_chara, ancestor->_motionKey)) {
-                        cyclicMotionOwnership = true;
-                        break;
-                    }
-                    // Native E-mote/motion assets are shallow ownership
-                    // trees.  A dozen nested Players already exceeds every
-                    // shipped KamiGAL/Nekopara hierarchy and is therefore a
-                    // malformed selector cycle even when each lookup made a
-                    // fresh snapshot object.
-                    if(ownershipDepth >= 12) {
-                        cyclicMotionOwnership = true;
-                        break;
-                    }
-                }
-                if(cyclicMotionOwnership) {
+                const int ownershipDepth = child.cyclicMotionDepth();
+                if(ownershipDepth != 0) {
                     child._allplaying = false;
                     child._queuing = false;
                     if(LOGGER && std::getenv("AETHERKIRI_MOTION_DEBUG")) {
@@ -3369,6 +3344,23 @@ namespace motion {
         }
     }
 
+    int Player::cyclicMotionDepth() const {
+        int depth = 0;
+        for(const Player *ancestor = _motionParentPlayer; ancestor;
+            ancestor = ancestor->_motionParentPlayer) {
+            // Reloaded modules can create fresh snapshots at every level.
+            if(++depth >= 12)
+                return depth;
+            if(_runtime && _runtime->activeMotion && ancestor->_runtime &&
+               ancestor->_runtime->activeMotion && sameMotionOwnershipIdentity(
+                   _runtime->activeMotion->path, _chara, _motionKey,
+                   ancestor->_runtime->activeMotion->path,
+                   ancestor->_chara, ancestor->_motionKey))
+                return depth;
+        }
+        return 0;
+    }
+
     void Player::updateLayersPhase3_ParticleSystem(double currentTime) {
         // --- sub_6BF0DC: Particle system (nodeType=4) ---
         // Fully aligned to libkrkr2.so 0x6BF0DC (~800 lines decompiled).
@@ -3593,7 +3585,8 @@ namespace motion {
             // When emitCount > 1, physics is skipped; next frame creates another particle.
             if (emitCount > 0) {
                 // 3a. Resolve srcList count (0x6BF810..0x6BF87C)
-                const auto &srcList = pn.activeSlot().srcList;
+                const auto &srcList = pn.particleMotionList.empty()
+                    ? pn.activeSlot().srcList : pn.particleMotionList;
                 const int srcListCount = static_cast<int>(srcList.size());
 
                 // Binary: if srcList count==0, skip creation entirely (0x6C02D0).
@@ -3616,12 +3609,17 @@ namespace motion {
                 // Handle "chara/motion" format (binary: sub_697D34 splits by "/")
                 std::string particleChara;
                 std::string motionPath;
-                auto slashPos = selectedSrc.find('/');
+                std::string source = selectedSrc;
+                const bool embeddedRef = source.rfind("motion/", 0) == 0;
+                if (embeddedRef) source.erase(0, 7);
+                const auto slashPos = embeddedRef ? source.find_last_of("/\\")
+                                                  : source.find_first_of("/\\");
                 if (slashPos != std::string::npos) {
-                    particleChara = selectedSrc.substr(0, slashPos);
-                    motionPath = selectedSrc.substr(slashPos + 1);
+                    particleChara = source.substr(0, slashPos);
+                    motionPath = source.substr(slashPos + 1);
                 } else {
-                    motionPath = selectedSrc;
+                    particleChara = detail::narrow(_chara);
+                    motionPath = source;
                 }
 
                 // 3b. Create child Player via TJS dispatch (0x6BF93C..0x6BFA00)
@@ -3635,8 +3633,19 @@ namespace motion {
                 childDisp->Release();
                 auto *child = childRaw;  // native pointer for subsequent use
                 // Binary: chara comes from the split path, not parent chara
-                child->setChara(particleChara.empty() ? _chara : detail::widen(particleChara));
-                child->onFindMotion(detail::widen(motionPath));
+                child->_motionParentPlayer = this;
+                child->setChara(detail::widen(particleChara));
+                const auto motionKey = detail::widen(motionPath);
+                if (_runtime->activeMotion && detail::findMotionClip(
+                        *_runtime->activeMotion, particleChara, motionPath, false)) {
+                    child->_motionKey = motionKey;
+                    child->loadFromSnapshot(_runtime->activeMotion);
+                    child->playMotionLike_0x6B2284(motionKey, 0);
+                } else {
+                    child->onFindMotion(motionKey);
+                }
+                if (child->cyclicMotionDepth() != 0) goto physics_step;
+                child->ensureNodeTreeBuilt();
                 // Stealth motion (0x6BFA08..0x6BFA40): binary checks child+776
                 // (stealth motion path) and plays it with flag 0x10. In our arch,
                 // propagate parent stealth fields so child resolves stealth if set.
@@ -3806,6 +3815,9 @@ namespace motion {
                         velY = zoomScale * speed * std::sin(dirRad);
                         velZ = speed * 0.0;
                     }
+                    cr.localState.posX = cr.accumulated.posX;
+                    cr.localState.posY = cr.accumulated.posY;
+                    cr.localState.posZ = cr.accumulated.posZ;
 
                     // 3h. Set flipX/Y (0x6BFF74..0x6BFFA4)
                     // Binary only writes + sets dirty when values differ.
@@ -3959,6 +3971,13 @@ namespace motion {
                     auto *child = pn.getParticleChild(ci);
                     if (!child || !child->_runtime) continue;
                     child->_zFactor = _zFactor;
+                    // Particles move independently in model space but share
+                    // the containing player's model-to-canvas transform.
+                    if (child->_runtime->drawAffineMatrix != _runtime->drawAffineMatrix) {
+                        child->_runtime->drawAffineMatrix = _runtime->drawAffineMatrix;
+                        child->_runtime->preparedRenderItemsValid = false;
+                        child->_layersDirty = true;
+                    }
                     if (!child->_runtime->nodes.empty()) {
                         auto &cr = child->_runtime->nodes[0];
                         cr.parentClipIndex = -1;
@@ -4596,12 +4615,8 @@ namespace motion {
                 }
                 ancestorVisitMarks[ancestorIndex] = ancestorVisitToken;
                 const auto &ancestor = nodes[ancestorIndex];
-                // Type 12 is an off-screen/composite container even when its
-                // own stencil mode is 1 rather than 4.  Its source is the
-                // group's base image, not an independent full-screen sibling.
-                // Keeping only mode-4 containers here flattened mode-1 child
-                // motions directly into the target and let their base images
-                // overwrite previously rendered nested artwork.
+                // Source-backed stencils and explicit mask groups both own
+                // their rendered descendants, including nested motions.
                 const bool isSpecialCompositeParent =
                     ancestor.nodeType == 12 || ancestor.nodeType == 7;
                 const bool inserted =
@@ -4637,8 +4652,13 @@ namespace motion {
             }
             const bool hasOwnSource =
                 node.hasSource && !node.interpolatedCache.src.empty();
+            // walkTree appends the first child immediately after its parent.
+            // Keep the mask role even while all children are hidden.
+            const bool sourceStencilGroup =
+                node.nodeType == 12 && node.stencilType == 1 && hasOwnSource &&
+                i + 1 < nodes.size() && nodes[i + 1].parentIndex == static_cast<int>(i);
             const bool needsGroupEntry =
-                requiredGroupNodeIndices[i] != 0;
+                requiredGroupNodeIndices[i] != 0 || sourceStencilGroup;
             if(!needsGroupEntry &&
                !node.forceVisible &&
                (((1 << node.nodeType) & bitmask) == 0)) {
@@ -4655,6 +4675,7 @@ namespace motion {
             entry.nodeLabel = node.layerName;
             entry.hasOwnSource = hasOwnSource;
             entry.groupOnly = needsGroupEntry;
+            entry.sourceStencil = sourceStencilGroup;
             entry.implicitVisibleStencilGroup =
                 node.implicitVisibleStencilGroup;
             entry.implicitVisibleStencilBase =

@@ -340,6 +340,7 @@ namespace {
                                std::hash<bool>{}(command.hasOwnSource));
         renderReuseHashCombine(seed,
                                std::hash<bool>{}(command.groupOnly));
+        renderReuseHashCombine(seed, std::hash<bool>{}(command.sourceStencil));
         // The low nibble is applied when this output is composited into its
         // parent. Only the high nibble changes source preparation here.
         renderReuseHashCombine(seed,
@@ -440,6 +441,7 @@ namespace {
             renderReuseHashCombine(seed, std::hash<int>{}(command.meshType));
             renderReuseHashCombine(seed, std::hash<int>{}(command.layerId));
             renderReuseHashCombine(seed, std::hash<bool>{}(command.groupOnly));
+            renderReuseHashCombine(seed, std::hash<bool>{}(command.sourceStencil));
             renderReuseHashCombine(
                 seed,
                 std::hash<bool>{}(command.implicitVisibleStencilGroup));
@@ -8023,6 +8025,7 @@ namespace motion {
             command.sourceMotion = entry.sourceMotion;
             command.hasOwnSource = entry.hasOwnSource;
             command.groupOnly = entry.groupOnly;
+            command.sourceStencil = entry.sourceStencil;
             command.implicitVisibleStencilGroup =
                 entry.implicitVisibleStencilGroup;
             command.implicitVisibleStencilBase =
@@ -8471,6 +8474,7 @@ namespace motion {
                     } else if(
                         !ancestorCommand.stencilMaskNodeIndices.empty() ||
                         ancestorCommand.implicitVisibleStencilGroup ||
+                        ancestorCommand.sourceStencil ||
                         isStandaloneAlphaModifier) {
                         ancestorCommand.childCommandIndices.push_back(
                             static_cast<int>(i));
@@ -9948,6 +9952,8 @@ namespace motion {
                 renderReuseHashCombine(
                     seed, std::hash<bool>{}(command.groupOnly));
                 renderReuseHashCombine(
+                    seed, std::hash<bool>{}(command.sourceStencil));
+                renderReuseHashCombine(
                     seed,
                     std::hash<bool>{
                         }(command.implicitVisibleStencilGroup));
@@ -10113,6 +10119,8 @@ namespace motion {
             }
 
             const bool hasChildren = !command.childCommandIndices.empty();
+            if(command.sourceStencil && !hasChildren)
+                return false;
             const bool useDirectRenderPath =
                 shouldUseDirectRenderPathLike_0x6C7440(command) &&
                 !hasChildren && !command.stencilMaskReferenced &&
@@ -10361,6 +10369,10 @@ namespace motion {
                 };
 
             if(!hasBuiltChildren) {
+                if(command.sourceStencil) {
+                    command.leafBuilt = false;
+                    return false;
+                }
                 applyStencilModifiers(
                     leafLayerObject, command.clipRect[0],
                     command.clipRect[1]);
@@ -10416,7 +10428,7 @@ namespace motion {
                 // any animation state.
                 const bool canTransferFreshLeaf =
                     command.leafBuilt && !reusedPristineLeaf &&
-                    !isStandaloneDifferenceGroup &&
+                    !isStandaloneDifferenceGroup && !command.sourceStencil &&
                     command.leafLayer.Type() == tvtObject;
                 if(canTransferFreshLeaf) {
                     std::swap(command.leafLayer,
@@ -10456,7 +10468,7 @@ namespace motion {
                     // difference artwork, so do not seed the composed layer
                     // with that root.
                     if(command.leafBuilt &&
-                       !isStandaloneDifferenceGroup) {
+                       !isStandaloneDifferenceGroup && !command.sourceStencil) {
                         const auto localRect =
                             localRectFromCommand(command);
                         composedLayer->CopyRect(
@@ -10846,6 +10858,14 @@ namespace motion {
                 }
             }
 
+            // A source-backed positive stencil supplies coverage to its
+            // descendants. Its RGB must never cover earlier sibling artwork.
+            if(command.sourceStencil && command.leafBuilt) {
+                applyMotionAlphaMaskLike_0x6AC4E4(
+                    composedLayerObject, 0, 0, command.leafLayer.AsObjectNoAddRef(),
+                    0, 0, clipWidth, clipHeight, 64, playerStencilType, 1,
+                    motionPath, _clampedEvalTime, command.nodeIndex, command.nodeIndex);
+            }
             applyIndependentDifferenceAlphaMasks(
                 command, composedLayerObject,
                 command.clipRect[0], command.clipRect[1]);

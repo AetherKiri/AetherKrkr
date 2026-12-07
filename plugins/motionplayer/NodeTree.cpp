@@ -724,6 +724,13 @@ namespace motion::detail {
                 node.particleType = static_cast<int>(*v);
             if (auto v = nodeTreePsbNumber(psbNode, "particleMaxNum"))
                 node.particleMaxNum = static_cast<int>(*v);
+            if (auto motions = nodeTreePsbList(psbNode, "particleMotionList")) {
+                for (const auto &entry : *motions) {
+                    auto name = std::dynamic_pointer_cast<PSB::PSBString>(entry);
+                    if (name && !name->value.empty())
+                        node.particleMotionList.push_back(name->value);
+                }
+            }
             if (auto v = nodeTreePsbNumber(psbNode, "particleAccelRatio"))
                 node.particleAccelRatio = *v;
             if (auto v = nodeTreePsbNumber(psbNode, "particleInheritAngle"))
