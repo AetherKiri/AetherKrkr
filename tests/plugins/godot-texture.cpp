@@ -1083,6 +1083,48 @@ TEST_CASE("Godot writable bitmap pointers upload edits beyond the first scanline
     }
 }
 
+TEST_CASE("Godot alpha blends upload the sampled tile of a repainted CPU surface") {
+    TestGpuBridge bridge;
+    GodotRenderManager manager;
+    auto *blend = manager.GetRenderMethod("AlphaBlend_d");
+    REQUIRE(blend != nullptr);
+    constexpr int size = 512;
+    constexpr int pitch = size * 4;
+    std::vector<std::uint8_t> pixels(pitch * size, 0);
+    GodotTexture2D src(pixels.data(), pitch, size, size, TVPTextureFormat::RGBA);
+    GodotTexture2D dst(nullptr, 0, 192, 192, TVPTextureFormat::RGBA);
+    REQUIRE(src.EnsureGpuHandle());
+    REQUIRE(dst.EnsureGpuHandle());
+    g_uploaded_texture_pixels = pixels;
+
+    const tTVPRect tile(16, 32, 208, 224);
+    std::pair<iTVPTexture2D *, tTVPRect> source(&src, tile);
+    const tRenderTexRectArray textures(&source, 1);
+    const tTVPRect dst_rect(0, 0, 192, 192);
+    const int inside = tile.top * pitch + tile.left * 4;
+    auto *bytes = static_cast<std::uint8_t *>(src.GetScanLineForWrite(0));
+    REQUIRE(bytes != nullptr);
+    bytes[inside] = 42;
+    bytes[0] = 17;
+    manager.OperateRect(blend, &dst, nullptr, dst_rect, textures);
+    REQUIRE(g_blend_rect_calls == 1);
+    CHECK(g_uploaded_texture_pixels[inside] == 42);
+    CHECK(g_uploaded_texture_pixels[0] == 0);
+    manager.OperateRect(blend, &dst, nullptr, dst_rect, textures);
+    CHECK(g_update_rgba_calls == 1);
+
+    bytes = static_cast<std::uint8_t *>(src.GetScanLineForWrite(0));
+    REQUIRE(bytes != nullptr);
+    bytes[inside] = 63;
+    manager.OperateRect(blend, &dst, nullptr, dst_rect, textures);
+    CHECK(g_uploaded_texture_pixels[inside] == 63);
+    CHECK(g_uploaded_texture_pixels[0] == 0);
+    source.second = tTVPRect(256, 256, 448, 448);
+    manager.OperateRect(blend, &dst, nullptr, dst_rect, textures);
+    CHECK(g_uploaded_texture_pixels[0] == 17);
+    CHECK(g_update_rgba_calls == 3);
+}
+
 TEST_CASE("Godot Gray textures update reused GPU glyph masks") {
     TestGpuBridge bridge;
     const std::array<std::uint8_t, 6> pixels = {1, 2, 3, 4, 5, 6};

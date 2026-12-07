@@ -937,6 +937,32 @@ void GodotTexture2D::CreateGpuHandle(const void *pixel, int pitch) {
         DiscardCpuStorage();
 }
 
+bool GodotTexture2D::PrepareGpuSourceRect(const tTVPRect &rect) {
+    // A script can repaint a full-size CPU scratch layer between every tile.
+    // The blend shader samples only its source rectangle, including when scaled.
+    const uint64_t surface_pixels = static_cast<uint64_t>(Width) * Height;
+    const uint64_t sampled_pixels = static_cast<uint64_t>(rect.get_width()) * rect.get_height();
+    if (cpu_dirty_ && cpu_dirty_full_ && gpu_handle_ != 0 &&
+        format_ == TVPTextureFormat::RGBA && !pixels_.empty() &&
+        surface_pixels >= kPartialUploadMinPixels && sampled_pixels <= surface_pixels / 4 &&
+        rect.included_in(tTVPRect(0, 0, Width, Height))) {
+        if (rect.included_in(uploaded_source_rect_)) return true;
+        if (uploaded_source_rect_.is_empty()) {
+            const auto *bridge = TVPGodotGpuBridgeGet();
+            ScopedUploadTiming upload_timing(true, static_cast<size_t>(sampled_pixels) * 4u);
+            if (bridge && bridge->update_rgba &&
+                bridge->update_rgba(gpu_handle_, pixels_.data(), pitch_, &rect)) {
+                uploaded_source_rect_ = rect;
+                // Keep the rest dirty. A subsequent read outside this crop
+                // synchronizes the full surface through the regular path.
+                upload_timing.Succeeded();
+                return true;
+            }
+        }
+    }
+    return EnsureGpuHandle() && UploadCpuToGpu(!DeferredGodotGpuDrainEnabled());
+}
+
 bool GodotTexture2D::EnsureGpuHandle() {
     if (gpu_handle_ == 0) {
         CreateGpuHandle(nullptr, 0);
@@ -2078,8 +2104,7 @@ void GodotRenderManager::OperateRect(iTVPRenderMethod *method, iTVPTexture2D *ta
         IsGpuRectFastPathEnabled("AlphaBlend_d") &&
         ShouldUseGpuRectFastPath(rctar, method_name.c_str(), dst, src) &&
         RectBoundsInsideTexture(textures[0].second, src) &&
-        dst->EnsureGpuHandle() && src->EnsureGpuHandle() &&
-        src->UploadCpuToGpu(!DeferredGodotGpuDrainEnabled()) &&
+        dst->EnsureGpuHandle() && src->PrepareGpuSourceRect(textures[0].second) &&
         dst->BlendGpuFrom(src, rctar, textures[0].second,
                           TVP_GODOT_GPU_BLEND_ALPHA_D,
                           godot_method != nullptr ? godot_method->Opacity() : 255,
