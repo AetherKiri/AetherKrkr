@@ -146,6 +146,7 @@ public:
     }
     void MarkCpuDirty() {
         CancelPendingGpuReadback();
+        uploaded_source_rect_.clear();
         cpu_dirty_ = true;
         gpu_dirty_ = false;
         cpu_pixels_known_zero_ = false;
@@ -158,6 +159,7 @@ public:
     // unconditional MarkCpuDirty() above.
     void MarkCpuDirtyRect(const tTVPRect &rc) {
         CancelPendingGpuReadback();
+        uploaded_source_rect_.clear();
         cpu_dirty_ = true;
         gpu_dirty_ = false;
         cpu_pixels_known_zero_ = false;
@@ -180,6 +182,7 @@ public:
     void ClearCpuDirtyRegion() {
         cpu_dirty_full_ = false;
         cpu_dirty_rect_.clear();
+        uploaded_source_rect_.clear();
     }
     bool CpuDirtyRegionIsFull() const { return cpu_dirty_full_; }
     bool CpuDirtyRegion(tTVPRect &out) const {
@@ -197,6 +200,7 @@ public:
 
 private:
     friend class GodotRenderManager;
+    bool PrepareGpuSourceRect(const tTVPRect &rect);
     bool CopyCpuSnapshotFrom(GodotTexture2D &source);
     void CreateGpuHandle(const void *pixel, int pitch);
     void ReleaseGpuHandle();
@@ -230,6 +234,7 @@ private:
     bool cpu_pixels_known_zero_ = false;
     bool cpu_dirty_full_ = true;
     tTVPRect cpu_dirty_rect_{};
+    tTVPRect uploaded_source_rect_{0, 0, 0, 0};
 };
 
 class GodotRenderManager final : public iTVPRenderManager {
