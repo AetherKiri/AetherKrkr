@@ -76,6 +76,19 @@ uint32_t g_host_surface_width = 1920;
 uint32_t g_host_surface_height = 1080;
 bool g_host_prefer_gpu_frame = true;
 std::atomic_bool g_host_publish_raw_source_frame{false};
+std::atomic_bool g_host_input_uses_published_frame{false};
+
+struct HostFrameInputGeometry {
+    const iTVPWindow *window = nullptr;
+    tTVPRect rect{};
+};
+
+// The CPU buffer and GPU texture are two representations of the same host
+// frame slot. Explicit EGL surfaces can be presented independently of it.
+HostFrameInputGeometry g_host_frame_input_geometry;
+#if defined(KRKR_ENABLE_GPU_BRIDGE)
+HostFrameInputGeometry g_host_egl_input_geometry;
+#endif
 std::vector<tTJSNI_Window *> g_host_window_owners;
 
 struct HostTextInputState {
@@ -295,6 +308,13 @@ void UnregisterHostWindow(tTJSNI_Window *owner) {
         std::remove(g_host_window_owners.begin(), g_host_window_owners.end(),
                     owner),
         g_host_window_owners.end());
+    std::lock_guard<std::mutex> lock(g_host_frame_mutex);
+    if(g_host_frame_input_geometry.window == owner)
+        g_host_frame_input_geometry = {};
+#if defined(KRKR_ENABLE_GPU_BRIDGE)
+    if(g_host_egl_input_geometry.window == owner)
+        g_host_egl_input_geometry = {};
+#endif
 }
 
 std::mutex g_host_video_overlay_mutex;
@@ -578,7 +598,7 @@ void LogHostFinalFrameStats(const char *source, const uint8_t *rgba,
     }
 }
 
-bool StoreLatestCpuFrameFromTexture(iTVPTexture2D *tex) {
+bool StoreLatestCpuFrameFromTexture(iTVPTexture2D *tex, const iTVPWindow *window) {
     if (!tex) return false;
     const tjs_uint tw = tex->GetWidth();
     const tjs_uint th = tex->GetHeight();
@@ -626,6 +646,7 @@ bool StoreLatestCpuFrameFromTexture(iTVPTexture2D *tex) {
         g_host_frame_height = static_cast<uint32_t>(th);
         g_host_frame_stride = dst_stride;
         g_host_frame_serial = serial;
+        g_host_frame_input_geometry = {window, tTVPRect(0, 0, tw, th)};
         g_host_gpu_texture = 0;
         g_host_gpu_width = 0;
         g_host_gpu_height = 0;
@@ -649,18 +670,36 @@ void GetHostSurfaceSize(tjs_int fallback_w, tjs_int fallback_h,
     if (height <= 0) height = fallback_h;
 }
 
-void PublishHostGpuFrame(uint64_t texture, uint32_t width, uint32_t height) {
+bool PublishHostGpuFrame(uint64_t texture, uint32_t width, uint32_t height,
+                         const iTVPWindow *window, const tTVPRect &input_rect) {
+    if(texture == 0 || width == 0 || height == 0) return false;
     std::lock_guard<std::mutex> lock(g_host_frame_mutex);
     g_host_gpu_texture = texture;
     g_host_gpu_width = width;
     g_host_gpu_height = height;
-    g_host_gpu_serial += 1;
+    if(g_host_input_uses_published_frame.load(std::memory_order_relaxed)) {
+        // A CPU/GPU switch can change the coordinate basis. Give it a new
+        // serial even if the other representation published the last frame.
+        g_host_gpu_serial = g_host_frame_serial + 1;
+    } else {
+        g_host_gpu_serial += 1;
+    }
     g_host_frame_rgba.clear();
     g_host_frame_width = width;
     g_host_frame_height = height;
     g_host_frame_stride = width * 4u;
     g_host_frame_serial = g_host_gpu_serial;
+    g_host_frame_input_geometry = {window, input_rect};
+    return true;
 }
+
+#if defined(KRKR_ENABLE_GPU_BRIDGE)
+void RememberEglInputGeometry(const iTVPWindow *window, const tTVPRect &input_rect) {
+    if(!g_host_input_uses_published_frame.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lock(g_host_frame_mutex);
+    g_host_egl_input_geometry = {window, input_rect};
+}
+#endif
 
 void ApplyDrawDeviceSurfaceRect(iTVPDrawDevice *dd, const tTVPRect &rect,
                                 tjs_int surface_w, tjs_int surface_h) {
@@ -680,6 +719,26 @@ tTJSNI_Window *TVPGetHostWindow() {
             return *it;
     }
     return nullptr;
+}
+
+bool TVPHostGetPublishedFrameInputRect(const iTVPWindow *window, tTVPRect &rect) {
+    if(!window || !g_host_input_uses_published_frame.load(std::memory_order_relaxed)) return false;
+    std::lock_guard<std::mutex> lock(g_host_frame_mutex);
+    // The embedded reader prefers the cached CPU/GPU front frame to pbuffer
+    // readback. An attached EGL surface is consumed directly instead.
+    const bool has_host_frame = !g_host_frame_rgba.empty() || g_host_gpu_texture != 0;
+    const auto *geometry = has_host_frame ? &g_host_frame_input_geometry : nullptr;
+#if defined(KRKR_ENABLE_GPU_BRIDGE)
+    auto &egl = krkr::GetEngineEGLContext();
+    if(egl.IsValid() && (!has_host_frame || egl.HasNativeWindow() || egl.HasIOSurface()))
+        geometry = &g_host_egl_input_geometry;
+#endif
+    if(!geometry || geometry->window != window ||
+       geometry->rect.get_width() <= 0 || geometry->rect.get_height() <= 0) {
+        return false;
+    }
+    rect = geometry->rect;
+    return true;
 }
 
 extern "C" void TVPHostGetTextInputState(uint32_t *ime_active,
@@ -774,11 +833,16 @@ extern "C" void TVPHostSetPublishRawSourceFrame(bool publish_raw_source) {
         g_host_gpu_texture = 0;
         g_host_gpu_width = 0;
         g_host_gpu_height = 0;
+        g_host_frame_input_geometry = {};
         ++g_host_frame_serial;
         g_host_gpu_serial = g_host_frame_serial;
     }
     spdlog::info("Host frame output={}",
                  publish_raw_source ? "raw_source" : "surface");
+}
+
+extern "C" void TVPHostSetInputUsesPublishedFrame(bool enabled) {
+    g_host_input_uses_published_frame.store(enabled, std::memory_order_relaxed);
 }
 
 extern "C" void TVPHostSetSurfaceSize(uint32_t width, uint32_t height) {
@@ -802,6 +866,11 @@ extern "C" void TVPHostResetForGameSession() {
         g_host_gpu_texture = 0;
         g_host_gpu_width = 0;
         g_host_gpu_height = 0;
+        g_host_frame_input_geometry = {};
+#if defined(KRKR_ENABLE_GPU_BRIDGE)
+        g_host_egl_input_geometry = {};
+#endif
+        g_host_input_uses_published_frame.store(false, std::memory_order_relaxed);
         // Keep serials monotonic so a newly published frame can never be
         // mistaken for the final frame of the preceding game session.
         ++g_host_frame_serial;
@@ -1133,9 +1202,10 @@ public:
                     output_tex->GetHeight(),
                     publish_raw_source ? "raw_source" : "surface");
             }
-            PublishHostGpuFrame(output_tex->GetGodotGpuHandle(),
-                                static_cast<uint32_t>(output_tex->GetWidth()),
-                                static_cast<uint32_t>(output_tex->GetHeight()));
+            const auto input_rect = output_tex == godot_tex ? tTVPRect(0, 0, tw, th) : surface_rect;
+            if(!PublishHostGpuFrame(output_tex->GetGodotGpuHandle(), output_tex->GetWidth(),
+                                    output_tex->GetHeight(), owner_, input_rect))
+                StoreLatestCpuFrameFromTexture(tex, owner_);
 
             auto* dd = owner_->GetDrawDevice();
             if (!dd) return;
@@ -1147,7 +1217,7 @@ public:
         }
         }
 
-        StoreLatestCpuFrameFromTexture(tex);
+        StoreLatestCpuFrameFromTexture(tex, owner_);
 
         auto* dd = owner_->GetDrawDevice();
         if (!dd) return;
@@ -1172,7 +1242,7 @@ public:
         const tTVPRect surface_rect = TVPGetHostViewport(tw, th, surface_w, surface_h);
 
         if(HasHostVideoOverlayFrame()) {
-            StoreLatestCpuFrameFromTexture(tex);
+            StoreLatestCpuFrameFromTexture(tex, owner_);
             auto* dd = owner_ ? owner_->GetDrawDevice() : nullptr;
             if (!dd) return;
             ApplyDrawDeviceSurfaceRect(dd, surface_rect, surface_w, surface_h);
@@ -1207,12 +1277,12 @@ public:
                         output_tex->GetHeight(),
                         publish_raw_source ? "raw_source" : "surface");
                 }
-                PublishHostGpuFrame(
-                    output_tex->GetGodotGpuHandle(),
-                    static_cast<uint32_t>(output_tex->GetWidth()),
-                    static_cast<uint32_t>(output_tex->GetHeight()));
+                const auto input_rect = output_tex == godot_tex ? tTVPRect(0, 0, tw, th) : surface_rect;
+                if(!PublishHostGpuFrame(output_tex->GetGodotGpuHandle(), output_tex->GetWidth(),
+                                        output_tex->GetHeight(), owner_, input_rect))
+                    StoreLatestCpuFrameFromTexture(tex, owner_);
             } else {
-                StoreLatestCpuFrameFromTexture(tex);
+                StoreLatestCpuFrameFromTexture(tex, owner_);
             }
 
             auto* dd = owner_->GetDrawDevice();
@@ -1228,7 +1298,7 @@ public:
                     "host_render_trace path=cpu_no_native primary={}x{} tex={}x{}",
                     primary_w, primary_h, tw, th);
             }
-            StoreLatestCpuFrameFromTexture(tex);
+            StoreLatestCpuFrameFromTexture(tex, owner_);
             auto* dd = owner_->GetDrawDevice();
             if (!dd) return;
             ApplyDrawDeviceSurfaceRect(dd, surface_rect, surface_w, surface_h);
@@ -1430,6 +1500,7 @@ public:
         // double-buffer flicker (alternating between current and stale
         // back-buffer contents).
         egl.MarkFrameDirty();
+        RememberEglInputGeometry(owner_, fitted);
 #endif
     }
 

@@ -322,6 +322,47 @@ static int _utf8_strcasecmp(const char *a, const char *b) {
     return *a - *b;
 }
 
+#if defined(__ANDROID__)
+static std::filesystem::path TVPResolveAndroidPathCase(
+    const std::filesystem::path &path) {
+    namespace fs = std::filesystem;
+    std::error_code error;
+    auto resolved = path;
+    std::vector<fs::path> missing;
+    // Exact paths take priority, including symlinks. Keep paths with permission
+    // errors intact for Android's existing file access fallbacks. Find the
+    // nearest usable parent before attempting to list any directory.
+    while(fs::symlink_status(resolved, error).type() == fs::file_type::not_found) {
+        auto parent = resolved.parent_path();
+        if(parent == resolved)
+            break;
+        missing.push_back(resolved.filename());
+        resolved = std::move(parent);
+    }
+
+    const fs::directory_iterator end;
+    for(auto name = missing.rbegin(); name != missing.rend(); ++name) {
+        auto exact = resolved / *name;
+        if(!name->empty() &&
+           fs::symlink_status(exact, error).type() == fs::file_type::not_found) {
+            fs::directory_iterator item(resolved, error);
+            while(!error && item != end &&
+                  _utf8_strcasecmp(name->c_str(), item->path().filename().c_str()))
+                item.increment(error);
+            if(error || item == end) {
+                // Preserve the spelling of new folders and save files.
+                for(; name != missing.rend(); ++name)
+                    resolved /= *name;
+                break;
+            }
+            exact = item->path();
+        }
+        resolved = std::move(exact);
+    }
+    return resolved;
+}
+#endif
+
 #if defined(__APPLE__)
 static int _utf8_strcasecmp_nfc(const char *a, const char *b) {
     CFStringRef sa = CFStringCreateWithCString(kCFAllocatorDefault, a,
@@ -414,24 +455,18 @@ void tTVPFileMedia::GetLocallyAccessibleName(ttstr &name) {
     // }
 #else // posix
 #if defined(__ANDROID__)
-    // Android sandbox frequently denies directory probing from "/" and we
-    // don't need case-insensitive recovery there. Fast-path absolute storage
-    // names to a direct POSIX path.
+    // Keep both Android absolute path spellings as direct POSIX paths. Only
+    // look up their disk spelling when an exact path is missing.
     if(!TJS_strncmp(ptr, TJS_W("./"), 2)) {
         ptr += 2; // skip "./"
-        if(*ptr) {
-            if(*ptr == TJS_W('/')) {
-                name = ttstr(ptr);
-            } else {
-                name = ttstr(TJS_W("/")) + ttstr(ptr);
-            }
-        } else {
-            name = TJS_W("/");
-        }
-        return;
+        newname = *ptr == TJS_W('/') ? ttstr(ptr) : ttstr(TJS_W("/")) + ttstr(ptr);
+    } else if(*ptr == TJS_W('/')) {
+        newname = ttstr(ptr);
     }
-    if(*ptr == TJS_W('/')) {
-        name = ttstr(ptr);
+    if(!newname.IsEmpty()) {
+        const std::filesystem::path native(newname.AsStdString());
+        const auto resolved = TVPResolveAndroidPathCase(native);
+        name = resolved == native ? newname : ttstr(resolved.native());
         return;
     }
 #endif
