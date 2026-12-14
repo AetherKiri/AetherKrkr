@@ -361,6 +361,55 @@ TEST_CASE("win32dialog exposes portable dialog template styles") {
               "WIN32Dialog.initCommonControlsEx(WIN32Dialog.ICC_BAR_CLASSES)"),
         &result);
     CHECK(result.AsInteger() == 1);
+
+    // Invalidate temporary templates before the modal callbacks run.
+    TVPGetScriptEngine()->ExecScript(TJS_W(R"tjs(
+        class ModalTest extends WIN32Dialog {
+            var closedText;
+            function ModalTest() {
+                super.WIN32Dialog(null);
+                var head = new global.WIN32Dialog.Header();
+                var label = new global.WIN32Dialog.Items();
+                var field = new global.WIN32Dialog.Items();
+                head.store(%[title:"Name",cx:120,cy:50]);
+                label.store(%[id:-1,windowClass:STATIC,title:"Enter name"]);
+                field.store(%[id:42,windowClass:EDIT]);
+                makeTemplate(head, label, field);
+                invalidate label; invalidate field; invalidate head;
+            }
+            function onInit(*) { setItemText(42,"Initial"); }
+            function onCommand(msg,id,lp) { this.close(id); }
+            function close(code) { closedText = getItemText(42); return super.close(code); }
+        }
+        var modalResult;
+        (function() {
+            var hadSystem = typeof global.System == "Object";
+            if(!hadSystem) global.System = %[];
+            var old;
+            if(typeof global.WIN32Dialog.inputBox == "Object") old = &global.WIN32Dialog.inputBox;
+            var dialog = new ModalTest();
+            global.WIN32Dialog.inputBox = function(title,prompt,value) {
+                return title + "/" + prompt + "/" + value;
+            };
+            global.modalResult = dialog.open(null) == 1 && dialog.closedText == "Name/Enter name/Initial";
+            global.WIN32Dialog.inputBox = function(*) { return void; };
+            global.modalResult = global.modalResult && dialog.open(null) == 2 && dialog.closedText == "Initial";
+            global.WIN32Dialog.inputBox = function(*) { return ""; };
+            global.modalResult = global.modalResult && dialog.open(null) == 1 && dialog.closedText === "";
+            if(!hadSystem) {
+                global.System.inform = function(message,title,labels) { return labels.count - 1; };
+                global.modalResult = global.modalResult &&
+                    dialog.messageBox("?", "Choice", 4) == 7 &&
+                    dialog.messageBox(null, "?", "Choice", 3) == 2 &&
+                    dialog.messageBox("?", "Choice", 6) == 11;
+            }
+            invalidate dialog;
+            global.WIN32Dialog.inputBox = old;
+            if(!hadSystem) delete global.System;
+        })();
+    )tjs"));
+    TVPGetScriptEngine()->EvalExpression(TJS_W("modalResult"), &result);
+    REQUIRE(result.AsInteger() == 1);
 }
 
 TEST_CASE("msbtnhook exposes portable mouse-hook initialization") {

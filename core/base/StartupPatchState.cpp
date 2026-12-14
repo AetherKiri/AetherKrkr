@@ -2,6 +2,7 @@
 #include "tjsArray.h"
 #include "tjsError.h"
 #include "tjsInterCodeGen.h"
+#include "tjsNative.h"
 
 #include <algorithm>
 #include <map>
@@ -219,6 +220,60 @@ bool tTVPStartupPatchState::RestoreScriptLoader() {
         TJS_W("execStorage"), nullptr, &original->value, object);
     if(TJS_FAILED(status)) TJSThrowFrom_tjs_error(status, TJS_W("execStorage"));
     return true;
+}
+
+// Some mobile compatibility patches link an effect module and then assign
+// empty functions for every method missing from the old player. Preserve
+// genuine script overrides, even for the same methods, and leave unknown
+// stubs alone. The snapshot includes registrations made by Plugins.link.
+size_t tTVPStartupPatchState::RestoreNativeLayerEffects() {
+    auto *global = engine_->GetGlobalNoAddRef();
+    tTJSVariant layer;
+    if(TJS_FAILED(global->PropGet(TJS_IGNOREPROP, TJS_W("Layer"), nullptr,
+                                  &layer, global)) || layer.Type() != tvtObject)
+        return 0;
+    auto *object = layer.AsObjectNoAddRef();
+    const auto original = std::find_if(state_->objects.begin(), state_->objects.end(),
+        [object](const State::Object &item) { return item.owner.AsObjectNoAddRef() == object; });
+    if(original == state_->objects.end()) return 0;
+
+    // Some mobile compatibility patches replace missing Windows plug-ins
+    // with empty Layer methods even after a successful Plugins.link. Restrict
+    // recovery to known drawing effects, leaving unrelated overrides alone.
+    static const std::set<Name> effects{
+        TJS_W("turnAlpha"), TJS_W("turnAlpha2"), TJS_W("turnAlpha3"),
+        TJS_W("turnOutline"), TJS_W("AlphaDivide"), TJS_W("AlphaBlend"),
+        TJS_W("ColorVectorEffectAdd"), TJS_W("ExtraColorVectorEffectAdd"),
+        TJS_W("WhiteToBlueBlurAdd"),
+        TJS_W("AlphaColorRect"), TJS_W("AlphaColorBlend"), TJS_W("AlphaColorBlend2"),
+        TJS_W("AlphaAdd"), TJS_W("AlphaAdd2"), TJS_W("ColorAlphaAdd"),
+        TJS_W("LightForAlpha"), TJS_W("LuminanceForAlpha"),
+        TJS_W("MaskRect"), TJS_W("ExMaskRect"), TJS_W("ExMaskRect2"),
+        TJS_W("LevelMaskRect"), TJS_W("LevelMaskRect2"),
+        TJS_W("MaskImageRideRect"), TJS_W("MaskImageRideRect2"),
+        TJS_W("MaskImageRideRect3"), TJS_W("MaskImageRideRect4"),
+        TJS_W("MaskImageRideRect5"), TJS_W("MaskImageRideRect7"),
+        TJS_W("MaskImageRideRect8"), TJS_W("MaskImageEffectRect"),
+        TJS_W("AlphaBorderInnerRect"), TJS_W("AlphaBorderImageCoverRect"),
+        TJS_W("AddMosaic"), TJS_W("TranslucentColorBlend"),
+        TJS_W("copyNotInterpolationRaster"), TJS_W("copyInterpolationRaster"),
+        TJS_W("copyVerticalRaster"), TJS_W("copyVerticalNotInterpolationRaster"),
+        TJS_W("copyVerticalInterpolationRaster")
+    };
+    size_t restored = 0;
+    for(const auto &method : original->bindings) {
+        if(!effects.count(BindingName(method.name)) || method.value.Type() != tvtObject ||
+           !dynamic_cast<tTJSNativeClassMethod *>(method.value.AsObjectNoAddRef())) continue;
+        tTJSVariant current;
+        const auto *name = method.name.c_str();
+        if(TJS_FAILED(object->PropGet(TJS_IGNOREPROP, name, nullptr, &current, object)) ||
+           current.Type() != tvtObject) continue;
+        auto *replacement = dynamic_cast<tTJSInterCodeContext *>(current.AsObjectNoAddRef());
+        if(!replacement || !replacement->IsEmptyFunctionExpression()) continue;
+        if(TJS_SUCCEEDED(object->PropSet(TJS_IGNOREPROP | method.flags, name,
+                                         nullptr, &method.value, object))) ++restored;
+    }
+    return restored;
 }
 
 size_t tTVPStartupPatchState::RestoreReappliedMethodAliases() {

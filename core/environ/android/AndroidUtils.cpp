@@ -1020,6 +1020,53 @@ int TVPShowSimpleMessageBox(const ttstr &text, const ttstr &caption,
 int TVPShowSimpleInputBox(ttstr &text, const ttstr &caption,
                           const ttstr &prompt,
                           const std::vector<ttstr> &vecButtons) {
+    if(TVPShouldAutoAcknowledgeMessageBox(caption, vecButtons.size())) return 0;
+    // Godot hosts do not provide KR2Activity. Use a local frame because the
+    // engine thread is attached for its lifetime, not per script invocation.
+    JNIEnv *env = JniHelper::getEnv();
+    if(env && env->PushLocalFrame(24) < 0) {
+        ClearJniException(env);
+        return -1;
+    }
+    if(env) {
+        jclass bridge = FindClassWithAppClassLoader(
+            env, "org/github/krkr2/aetherkiri/EngineBridge");
+        jmethodID show = bridge ? env->GetStaticMethodID(bridge, "showInputBox",
+            "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;"
+            "Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;")
+            : nullptr;
+        ClearJniException(env);
+        if(show) {
+            int choice = -1;
+            if(jobject activity = GetGodotActivity(env)) {
+                const auto string = [env](const ttstr &value) {
+                    return env->NewString(reinterpret_cast<const jchar *>(value.c_str()),
+                                          value.GetLen());
+                };
+                const ttstr ok = vecButtons.empty() ? ttstr() : vecButtons[0];
+                const ttstr cancel = vecButtons.size() < 2 ? ttstr() : vecButtons[1];
+                jstring title = string(caption);
+                jstring label = title ? string(prompt) : nullptr;
+                jstring initial = label ? string(text) : nullptr;
+                jstring accept = initial ? string(ok) : nullptr;
+                jstring reject = accept ? string(cancel) : nullptr;
+                auto value = reject ? static_cast<jstring>(env->CallStaticObjectMethod(
+                    bridge, show, activity, title, label, initial, accept, reject)) : nullptr;
+                if(!env->ExceptionCheck() && value) {
+                    if(const auto *chars = env->GetStringChars(value, nullptr)) {
+                        text = ttstr(reinterpret_cast<const tjs_char *>(chars),
+                                     env->GetStringLength(value));
+                        env->ReleaseStringChars(value, chars);
+                        choice = 0;
+                    }
+                }
+            }
+            ClearJniException(env);
+            env->PopLocalFrame(nullptr);
+            return choice;
+        }
+        env->PopLocalFrame(nullptr);
+    }
     JniMethodInfo methodInfo;
     if(JniHelper::getStaticMethodInfo(
            methodInfo, "org/tvp/kirikiri2/KR2Activity", "ShowInputBox",
