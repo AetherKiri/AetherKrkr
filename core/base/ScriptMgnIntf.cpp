@@ -2675,6 +2675,7 @@ const tjs_char *TVPGetOptionalLogPadGuardScript() {
         "      (typeof this.LogWindow == 'undefined' || this.LogWindow === global.LogWindowPad) &&\n"
         "      (typeof global.WIN32Dialog != 'Object' ||\n"
         "       typeof global.WIN32Dialog.Header != 'Object' ||\n"
+        "       (typeof global.WIN32Dialog.supportsModeless != 'undefined' && !global.WIN32Dialog.supportsModeless) ||\n"
         "       typeof global.WIN32Dialog.Items != 'Object')) return;\n"
         "  return (global.KAGWindow.__aetherKiriOrigInitLogPad incontextof this)(*);\n"
         " };\n"
@@ -2960,7 +2961,14 @@ static void TVPApplyPostScriptCompatibilityPatches(const ttstr &shortname) {
         try {
             tTJSVariant applied;
             TVPExecuteExpression(
-                TJS_W("(function(){var k=global.kag;var c=global.SystemConfig;if(k!==void && c!==void && c.multiLangForceMultiLang && !c.useMultiLang && k.languageType>0 && c.subLanguageType>=0){c.subLanguageType=-1;return 1;}return 0;})()"),
+                TJS_W("(function(){"
+                      "if(typeof global.kag!='Object' || typeof global.SystemConfig!='Object') return 0;"
+                      "var k=global.kag, c=global.SystemConfig;"
+                      "if(k && c && typeof c.multiLangForceMultiLang!='undefined' && "
+                      "c.multiLangForceMultiLang && typeof c.useMultiLang!='undefined' && !c.useMultiLang && "
+                      "typeof k.languageType!='undefined' && k.languageType>0 && "
+                      "typeof c.subLanguageType!='undefined' && c.subLanguageType>=0){"
+                      "c.subLanguageType=-1;return 1;}return 0;})()"),
                 &applied);
             if(applied.AsInteger() != 0)
                 spdlog::info("Applied single-language compatibility for multi-language message renderer");
@@ -3227,6 +3235,7 @@ void TVPExecuteStorage(const ttstr &name, iTJSDispatch2 *context,
         ~ReplayState() {
             if(!before) return;
             try {
+                before->RestoreNativeLayerEffects();
                 const auto count = before->RestoreReappliedMethodAliases();
                 if(count)
                     spdlog::info("Restored original targets for {} reapplied method hooks", count);
@@ -3244,7 +3253,7 @@ void TVPExecuteStorage(const ttstr &name, iTJSDispatch2 *context,
             TVPDeferredRootPatchState->PrepareRetry();
             TVPDeferredRootPatchState.reset();
         }
-        replayState.before = std::make_unique<tTVPStartupPatchState>(TVPScriptEngine);
+        replayState.before = std::make_unique<tTVPStartupPatchState>(TVPScriptEngine, true);
         inheritedMembers = std::make_unique<tTJSMemberWriteScope>(
             TVPScriptEngine->GetGlobalNoAddRef(), TVPInheritDeferredPatchMembers);
     }
@@ -4315,6 +4324,8 @@ void TVPExecuteStartupScript() {
             auto originalBindings = std::make_unique<tTVPStartupPatchState>(TVPScriptEngine, true);
             try {
                 TVPExecuteStorage(patch);
+                const auto restored = originalBindings->RestoreNativeLayerEffects();
+                if(restored) spdlog::info("Kept {} native Layer effects over empty patch methods", restored);
             } catch(const TJS::eTJSScriptError &e) {
                 if(dynamic_cast<const TJS::eTJSScriptException *>(&e)) throw;
                 const auto dependency =

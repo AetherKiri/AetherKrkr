@@ -547,6 +547,14 @@ namespace TJS {
 
         tjs_uint GetDataSize() const { return DataAreaSize; }
 
+        // A bare function(){} consists solely of Commit's implicit return.
+        [[nodiscard]] bool IsEmptyFunctionExpression() const {
+            return ContextType == ctExprFunction && GetValidity() && CodeArea &&
+                FuncDeclArgCount == 0 && DataAreaSize == 0 && CodeAreaSize == 3 &&
+                CodeArea[0] == VM_SRV && CodeArea[1] == TJS_TO_VM_REG_ADDR(0) &&
+                CodeArea[2] == VM_RET;
+        }
+
         // Conservative identity check for a recompiled method wrapper.
         // Requires identical executable data and a direct call to the alias
         // on this (or the this/global proxy); source filenames may differ.

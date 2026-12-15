@@ -645,7 +645,19 @@ void TVPLoadPlugin(const ttstr &name) {
         resolvedName = TJS_W("motionplayer.dll");
 
     const char *stub = nullptr;
-    bool loaded = TVPLoadInternalPlugin(resolvedName);
+    // KAGParser is installed with the engine's native classes. Do not try
+    // to load a second DLL for scripts that explicitly link it.
+    bool loaded = false;
+    if(normalizedShortName == TJS_W("kagparser.dll")) {
+        if(auto *global = TVPGetScriptDispatch()) {
+            tTJSVariant parser;
+            loaded = TJS_SUCCEEDED(global->PropGet(0, TJS_W("KAGParser"), nullptr,
+                                                   &parser, global)) &&
+                     parser.Type() == tvtObject && parser.AsObjectNoAddRef();
+            global->Release();
+        }
+    }
+    if(!loaded) loaded = TVPLoadInternalPlugin(resolvedName);
     if(!loaded && TVPIsProxyPluginName(normalizedShortName)) {
         loaded = TVPRegisterProxyFsStub();
         if(loaded) {
@@ -772,6 +784,11 @@ void TVPLoadInternalPlugins() {
         TVPLoadPlugin(TJS_W("hxv4_decoder.dll"));
         TVPLoadPlugin(TJS_W("varfile.dll"));
         TVPLoadPlugin(TJS_W("shrinkCopy.dll"));
+        // Some KAG effect scripts use Layer.turnAlpha without a preceding
+        // Plugins.link. Load the bundled provider before any Layer is created.
+        // Repeated explicit links are idempotent in the module registry.
+        if(ncbAutoRegister::HasModule(TJS_W("layerexalpha.dll")))
+            TVPLoadPlugin(TJS_W("layerExAlpha.dll"));
     }
     PluginCallTracer::Instance().LogRegistrationEnd();
 }

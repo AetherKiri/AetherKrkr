@@ -81,6 +81,12 @@ TEST_CASE("optional log pad guard preserves supported log windows and arguments"
             "class WIN32Dialog {} class DialogHeader {}"
             "WIN32Dialog.Header=DialogHeader;"));
     }
+    SECTION("modal templates do not provide a modeless log window") {
+        engine->ExecScript(TJS_W(
+            "class WIN32Dialog {} class DialogHeader {} class DialogItems {}"
+            "WIN32Dialog.Header=DialogHeader; WIN32Dialog.Items=DialogItems;"
+            "WIN32Dialog.supportsModeless=false;"));
+    }
     SECTION("dialog templates are available") {
         engine->ExecScript(TJS_W(
             "class WIN32Dialog {}"

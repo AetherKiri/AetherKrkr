@@ -324,9 +324,33 @@ void TVPProcessInputEvents() { /* pass */ }
 int TVPShowSimpleInputBox(ttstr &text, const ttstr &caption,
                           const ttstr &prompt,
                           const std::vector<ttstr> &vecButtons) {
-    // TODO
-    spdlog::get("core")->warn("macos platform simple input box not implement");
-    return 0;
+    if(TVPShouldAutoAcknowledgeMessageBox(caption, vecButtons.size())) return 0;
+    if(![NSThread isMainThread]) {
+        __block int result = -1;
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            result = TVPShowSimpleInputBox(text, caption, prompt, vecButtons);
+        });
+        return result;
+    }
+    @autoreleasepool {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = [NSString stringWithUTF8String:caption.AsStdString().c_str()];
+        alert.informativeText = [NSString stringWithUTF8String:prompt.AsStdString().c_str()];
+        NSTextField *input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 300, 24)];
+        input.stringValue = [NSString stringWithUTF8String:text.AsStdString().c_str()];
+        alert.accessoryView = input;
+        alert.window.initialFirstResponder = input;
+        for(const auto &button : vecButtons)
+            [alert addButtonWithTitle:[NSString stringWithUTF8String:button.AsStdString().c_str()]];
+        if(alert.buttons.count > 1) alert.buttons[1].keyEquivalent = @"\033";
+        const auto response = [alert runModal];
+        if(response == NSAlertFirstButtonReturn) text = ttstr(input.stringValue.UTF8String);
+#if !__has_feature(objc_arc)
+        [input release];
+        [alert release];
+#endif
+        return response - NSAlertFirstButtonReturn;
+    }
 }
 
 tjs_uint32 TVPGetRoughTickCount32() {

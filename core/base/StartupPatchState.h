@@ -24,6 +24,7 @@ public:
     bool RestoreScriptLoader();
     void PrepareRetry();
     size_t RestoreReappliedMethodAliases();
+    size_t RestoreNativeLayerEffects();
 };
 
 // Native plugin registrations outlive a failed script. Retain only the
