@@ -43,7 +43,7 @@ void Collect(tTJSNI_BaseLayer *layer, const std::string &parent,
              const std::unordered_set<tTJSNI_BaseLayer *> &live,
              std::unordered_set<tTJSNI_BaseLayer *> &seen,
              std::vector<Node> &nodes) {
-    if(!layer || !live.contains(layer) || !seen.insert(layer).second)
+    if(!layer || live.find(layer) == live.end() || !seen.insert(layer).second)
         return;
     Node node{layer, "n" + std::to_string(nodes.size() + 1), parent, {}};
     const std::size_t parent_index = nodes.size();
@@ -52,7 +52,7 @@ void Collect(tTJSNI_BaseLayer *layer, const std::string &parent,
     const tjs_int count = layer->GetCount();
     for(tjs_int i = 0; i < count; ++i) {
         tTJSNI_BaseLayer *child = layer->GetChildren(i);
-        if(!child || !live.contains(child) || seen.contains(child))
+        if(!child || live.find(child) == live.end() || seen.find(child) != seen.end())
             continue;
         const std::size_t before = nodes.size();
         Collect(child, id, live, seen, nodes);
