@@ -38,7 +38,43 @@
 #include <thread>
 #include <fmt/format.h>
 
+#include "tjsHostDebug.h"
+
 namespace TJS {
+    namespace {
+        std::mutex TJSHostDebugHookMutex;
+        std::atomic<TJSHostDebugLineHook> TJSHostDebugHook{nullptr};
+        void *TJSHostDebugHookData = nullptr;
+        thread_local unsigned TJSHostDebugCallDepth = 0;
+
+        class TJSHostDebugExecutionScope {
+        public:
+            TJSHostDebugExecutionScope() { ++TJSHostDebugCallDepth; }
+            ~TJSHostDebugExecutionScope() { --TJSHostDebugCallDepth; }
+        };
+
+        bool TJSGetHostDebugLineHook(TJSHostDebugLineHook &hook,
+                                     void *&userData) {
+            hook = TJSHostDebugHook.load(std::memory_order_acquire);
+            if(!hook)
+                return false;
+            std::lock_guard<std::mutex> lock(TJSHostDebugHookMutex);
+            hook = TJSHostDebugHook.load(std::memory_order_relaxed);
+            userData = TJSHostDebugHookData;
+            return hook != nullptr;
+        }
+    } // namespace
+
+    void TJSSetHostDebugLineHook(TJSHostDebugLineHook hook, void *userData) {
+        std::lock_guard<std::mutex> lock(TJSHostDebugHookMutex);
+        TJSHostDebugHookData = userData;
+        TJSHostDebugHook.store(hook, std::memory_order_release);
+    }
+
+    void TJSClearHostDebugLineHook() {
+        TJSSetHostDebugLineHook(nullptr, nullptr);
+    }
+
     //---------------------------------------------------------------------------
     // utility functions
     //---------------------------------------------------------------------------
@@ -1773,6 +1809,8 @@ namespace TJS {
                 TJSThrowFrom_tjs_error(TJS_E_INVALIDOBJECT);
             }
             tjs_int32 *code = codesave = CodeArea + startip;
+            TJSHostDebugExecutionScope hostDebugExecutionScope;
+            tjs_int lastHostDebugLine = -1;
 
             if(TJSStackTracerEnabled())
                 TJSStackTracerSetCodePointer(CodeArea, &codesave);
@@ -1784,6 +1822,23 @@ namespace TJS {
 
             while(true) {
                 codesave = code;
+                TJSHostDebugLineHook hostDebugHook = nullptr;
+                void *hostDebugUserData = nullptr;
+                if(TJSGetHostDebugLineHook(hostDebugHook, hostDebugUserData) &&
+                   Block->GetScript()) {
+                    const tjs_int sourcePos = CodePosToSrcPos(code - CodeArea);
+                    const tjs_int line = Block->SrcPosToLine(sourcePos) + 1;
+                    if(line != lastHostDebugLine) {
+                        lastHostDebugLine = line;
+                        const std::string sourceName =
+                            ttstr(Block->GetName()).AsStdString();
+                        const std::string contextDescription =
+                            GetShortDescriptionWithClassName().AsStdString();
+                        hostDebugHook(sourceName.c_str(), line,
+                                      contextDescription.c_str(),
+                                      TJSHostDebugCallDepth, hostDebugUserData);
+                    }
+                }
                 if(TJSReplayTraceEnabled()) {
                     const std::string replayDesc =
                         GetShortDescriptionWithClassName().AsStdString();

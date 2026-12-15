@@ -112,6 +112,15 @@ target_link_libraries(layer-image-assignment PRIVATE Catch2::Catch2 krkr2core
     ${_KRKR2PLUGIN_LINK_ITEM})
 catch_discover_tests(layer-image-assignment)
 
+add_executable(layer-accessibility-tree main.cpp layer-accessibility-tree.cpp
+    ${_ENGINE_API_TEXT_TRANSFORM_SOURCE})
+target_link_libraries(layer-accessibility-tree PRIVATE Catch2::Catch2 krkr2core
+    ${_KRKR2PLUGIN_LINK_ITEM})
+ target_include_directories(layer-accessibility-tree PRIVATE
+    "${KRKR2_TESTS_ROOT}/core/visual"
+    "${KRKR2_TESTS_ROOT}/core/visual/impl")
+catch_discover_tests(layer-accessibility-tree)
+
 add_executable(host-window-input main.cpp host-window-input.cpp
     ${_ENGINE_API_TEXT_TRANSFORM_SOURCE})
 target_link_libraries(host-window-input PRIVATE Catch2::Catch2 krkr2core

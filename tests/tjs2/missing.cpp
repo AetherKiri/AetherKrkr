@@ -3,8 +3,11 @@
 #include "tjs.h"
 #include "tjsError.h"
 #include "tjsInterCodeGen.h"
+#include "tjsHostDebug.h"
 
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -26,6 +29,49 @@ struct TJSReleaser {
 };
 
 } // namespace
+
+namespace {
+
+struct HostDebugLine {
+    std::string source;
+    int line;
+    std::string context;
+    unsigned depth;
+};
+
+void CaptureHostDebugLine(const char *source, int line, const char *context,
+                          unsigned depth, void *data) {
+    static_cast<std::vector<HostDebugLine> *>(data)->push_back(
+        { source, line, context, depth });
+}
+
+} // namespace
+
+TEST_CASE("TJS host debug hook reports source line transitions") {
+    std::unique_ptr<tTJS, TJSReleaser> engine(new tTJS());
+    tTJSVariant result;
+    std::vector<HostDebugLine> lines;
+    TJS::TJSSetHostDebugLineHook(CaptureHostDebugLine, &lines);
+    try {
+        engine->ExecScript(TJS_W("var first = 1;\n"
+                                 "var second = first + 1;\n"
+                                 "return second;"),
+                           &result, nullptr, TJS_W("agent-lines.tjs"));
+    } catch(...) {
+        TJS::TJSClearHostDebugLineHook();
+        throw;
+    }
+    TJS::TJSClearHostDebugLineHook();
+
+    CHECK(result.AsInteger() == 2);
+    REQUIRE(lines.size() == 3);
+    for(size_t i = 0; i < lines.size(); ++i) {
+        CHECK(lines[i].source == "agent-lines.tjs");
+        CHECK(lines[i].line == static_cast<int>(i + 1));
+        CHECK_FALSE(lines[i].context.empty());
+        CHECK(lines[i].depth >= 1);
+    }
+}
 
 TEST_CASE("TJS missing dispatch is independent of compatibility mocks") {
     std::unique_ptr<tTJS, TJSReleaser> engine(new tTJS());
