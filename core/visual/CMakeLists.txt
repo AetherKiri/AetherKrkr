@@ -3,6 +3,7 @@ project(core_visual_module LANGUAGES CXX)
 
 set(VISUAL_PATH ${CMAKE_CURRENT_LIST_DIR})
 set(VISUAL_SOURCE_FILES
+    ${VISUAL_PATH}/AccessibilityTree.cpp
     ${VISUAL_PATH}/LoadWEBP.cpp
     ${VISUAL_PATH}/TransIntf.cpp
     ${VISUAL_PATH}/MenuItemIntf.cpp
