@@ -435,6 +435,7 @@ tTJS *TVPScriptEngine = nullptr;
 ttstr TVPStartupScriptName(TJS_W("startup.tjs"));
 
 static bool TVPExecutingStartupScript = false;
+static tjs_uint64 TVPStartupRootRequestSerial = 0;
 static ttstr TVPStartupPatchPreprocessorStorage;
 static ttstr TVPStartupPatchPreprocessorPrefix;
 static ttstr TVPDeferredRootPatch;
@@ -4315,6 +4316,7 @@ void TVPExecuteStartupScript() {
     TVPStartupPatchPreprocessorStorage.Clear();
     TVPStartupPatchPreprocessorPrefix.Clear();
 
+    bool restoredScriptLoader = false;
     ttstr strPatchError;
     try {
         TVPInstallStartupPatchPrerequisites();
@@ -4333,7 +4335,8 @@ void TVPExecuteStartupScript() {
                 if(dependency.IsEmpty() ||
                    !TVPIsExistentStorage(TJS_W("system/Initialize.tjs"))) throw;
                 originalBindings->SealAttempt();
-                if(originalBindings->RestoreScriptLoader())
+                restoredScriptLoader = originalBindings->RestoreScriptLoader();
+                if(restoredScriptLoader)
                     spdlog::info("Restored script loader for framework startup after incomplete patch");
                 TVPDeferredRootPatchState = std::move(originalBindings);
                 TVPDeferredRootPatch = TVPSearchPlacedPath(patch);
@@ -4420,6 +4423,11 @@ void TVPExecuteStartupScript() {
             tTVPStartupScriptPhaseGuard startup_phase_guard(
                 TVPExecutingStartupScript);
             try {
+                // Only the first nested script load of the default entry can
+                // substitute the framework for a missing bootstrap script.
+                TVPStartupRootRequestSerial = restoredScriptLoader &&
+                    startupScript == TJS_W("startup.tjs") ?
+                    TVPGetStorageExecutionSerial() + 1 : 0;
                 // TVPExecuteStorage handles both text and compiled TJS.
                 TVPExecuteStorage(startupScript);
                 TVPStartupSuccess = true;
@@ -4897,6 +4905,17 @@ tjs_error TVPExecStorageFromScript(tTJSVariant *result, tjs_int numparams,
         ? param[2]->AsObjectNoAddRef()
         : nullptr;
 
+    // A deferred mobile patch may have disabled execStorage in a package
+    // that omits the root shim. Enter KAG at the call site so startup keeps
+    // its own control flow and the existing patch retry runs after startup.
+    if(TVPExecutingStartupScript && TVPDeferredRootPatchPending &&
+       numparams == 1 && name == TJS_W("root.tjs") &&
+       TVPStartupRootRequestSerial == TVPGetStorageExecutionSerial() &&
+       !TVPIsExistentStorage(name) &&
+       TVPIsExistentStorage(TJS_W("system/Initialize.tjs"))) {
+        spdlog::info("Using KAG initializer for missing startup root.tjs");
+        name = TJS_W("system/Initialize.tjs");
+    }
     TVPExecuteStorage(name, context, result, false, modestr.c_str());
     return TJS_S_OK;
 }
