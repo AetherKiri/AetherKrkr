@@ -206,6 +206,67 @@ TEST_CASE("an incomplete root patch cannot disable framework script loading",
     CHECK(fixture.value(TJS_W("fallbackRuns")) == 1);
 }
 
+TEST_CASE("a deferred patch can enter KAG through a missing root shim",
+          "[startup]") {
+    StartupFixture fixture;
+    auto *scripts = TVPCreateNativeClass_Scripts();
+    tTJSVariant value(scripts);
+    scripts->Release();
+    auto *global = TVPScriptEngine->GetGlobalNoAddRef();
+    REQUIRE(TJS_SUCCEEDED(global->PropSet(TJS_MEMBERENSURE,
+        TJS_W("Scripts"), nullptr, &value, global)));
+
+    TVPScriptEngine->ExecScript(TJS_W("var completed=0, resumed=0;"));
+    const auto *patch = TJS_W(
+        "Scripts.execStorage=function() {}; dm('patch'); global.completed=global.completed+1;");
+    fixture.write("patch.tjs", ttstr(patch).AsStdString().c_str());
+    fixture.write("startup.tjs",
+        "global.startupRuns++; Scripts.execStorage('root.tjs'); global.resumed++;");
+    fixture.write("system/Initialize.tjs",
+        "global.fallbackRuns++; global.dm=function(msg) {}; global.kag=%[]; class KAGWindow {}");
+
+    SECTION("text patch") {}
+    SECTION("compiled patch") {
+        std::unique_ptr<tTJSBinaryStream> output(
+            TVPCreateStream(TJS_W("patch.tjs"), TJS_BS_WRITE));
+        TVPScriptEngine->CompileScript(patch, output.get(), false, false,
+                                       false, TJS_W("patch.tjs"));
+        output.reset();
+        TVPClearStorageCaches();
+    }
+    SECTION("a real root script takes precedence") {
+        fixture.write("root.tjs",
+            "global.dm=function(msg) {}; global.kag=%[]; class KAGWindow {}");
+        REQUIRE_NOTHROW(TVPExecuteStartupScript());
+        CHECK(fixture.value(TJS_W("fallbackRuns")) == 0);
+        CHECK(fixture.value(TJS_W("completed")) == 1);
+        return;
+    }
+    SECTION("a nested missing script does not restart initialization") {
+        fixture.write("startup.tjs", "Scripts.execStorage('system/Initialize.tjs');");
+        fixture.write("system/Initialize.tjs",
+            "global.fallbackRuns++; Scripts.execStorage('root.tjs');");
+        CHECK_THROWS_AS(TVPExecuteStartupScript(), TJS::eTJSScriptError);
+        CHECK_FALSE(TVPStartupSuccess);
+        CHECK(fixture.value(TJS_W("fallbackRuns")) == 1);
+        return;
+    }
+    SECTION("a patch that left the loader intact cannot redirect startup") {
+        fixture.write("patch.tjs", "dm('patch');");
+        CHECK_THROWS_AS(TVPExecuteStartupScript(), TJS::eTJSScriptError);
+        CHECK_FALSE(TVPStartupSuccess);
+        CHECK(fixture.value(TJS_W("fallbackRuns")) == 0);
+        return;
+    }
+
+    REQUIRE_NOTHROW(TVPExecuteStartupScript());
+    CHECK(TVPStartupSuccess);
+    CHECK(fixture.value(TJS_W("startupRuns")) == 1);
+    CHECK(fixture.value(TJS_W("fallbackRuns")) == 1);
+    CHECK(fixture.value(TJS_W("resumed")) == 1);
+    CHECK(fixture.value(TJS_W("completed")) == 1);
+}
+
 TEST_CASE("deferred patches can reapply framework method hooks without recursion",
           "[startup]") {
     StartupFixture fixture;
