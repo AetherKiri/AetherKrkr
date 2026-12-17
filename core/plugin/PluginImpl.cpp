@@ -57,28 +57,6 @@ bool TVPRegisterGlobalObject(const tjs_char *name, iTJSDispatch2 *dsp);
 
 static iTJSDispatch2 *s_ProxyStorageMap = nullptr;
 static iTVPStorageMedia *s_ProxyStorageMedia = nullptr;
-static ttstr TVPPluginLoadMode(TJS_W("krkrsdl3"));
-
-static ttstr TVPNormalizePluginLoadMode(const ttstr &mode) {
-    ttstr normalized = mode.AsLowerCase();
-    if(normalized == TJS_W("aether_all"))
-        return TJS_W("aether_all");
-    return TJS_W("krkrsdl3");
-}
-
-void TVPSetPluginLoadMode(const ttstr &mode) {
-    TVPPluginLoadMode = TVPNormalizePluginLoadMode(mode);
-}
-
-const ttstr &TVPGetPluginLoadMode() { return TVPPluginLoadMode; }
-
-bool TVPIsKrkrsdl3PluginLoadMode() {
-    return TVPPluginLoadMode == TJS_W("krkrsdl3");
-}
-
-bool TVPIsAetherAllPluginLoadMode() {
-    return TVPPluginLoadMode == TJS_W("aether_all");
-}
 
 class tTJSNC_BootstrapLinkZResult : public tTJSDispatch {
     tjs_uint RefCount = 1;
@@ -742,13 +720,12 @@ struct tTVPFoundPlugin {
 static tjs_int TVPAutoLoadPluginCount = 0;
 
 static void TVPSearchPluginsAt(std::vector<tTVPFoundPlugin> &list,
-                               std::string folder, bool includeDll) {
+                               std::string folder) {
     TVPListDir(folder, [&](const std::string &filename, int mask) {
         if(mask & S_IFREG) {
             if(filename.length() >= 4) {
                 const char *ext = filename.c_str() + filename.length() - 4;
-                if(!strcasecmp(ext, ".tpm") ||
-                   (includeDll && !strcasecmp(ext, ".dll"))) {
+                if(!strcasecmp(ext, ".tpm")) {
                     tTVPFoundPlugin fp;
                     fp.Path = folder;
                     fp.Name = filename;
@@ -761,35 +738,25 @@ static void TVPSearchPluginsAt(std::vector<tTVPFoundPlugin> &list,
 
 void TVPLoadInternalPlugins() {
     PluginCallTracer::Instance().LogRegistrationStart();
-    tTJSVariant mode;
-    if(TVPGetCommandLine(TJS_W("plugin_load_mode"), &mode))
-        TVPSetPluginLoadMode(mode.AsStringNoAddRef());
-
-    spdlog::info("TVPLoadInternalPlugins: plugin_load_mode={}",
-                 TVPPluginLoadMode.AsStdString());
     ncbAutoRegister::AllRegist();
     // A number of older Artemis titles construct Offscreen/Texture objects
     // from their first startup script, before they explicitly link any GPU
     // helper script.  Keep the graphics compatibility module available at
     // the same point as the other internal plug-ins so those global classes
-    // exist during startup in both core and full load modes.
+    // exist during startup.
     ncbAutoRegister::LoadModule(TJS_W("krkrgles.dll"));
     // Root patches run before startup.tjs can explicitly link modules. Their
     // encoding, dispatch and stream ABI is part of the core startup contract.
     ncbAutoRegister::LoadModule(TJS_W("kirikiroid2.dll"));
-    if(TVPIsAetherAllPluginLoadMode()) {
-        ncbAutoRegister::LoadAllModules();
-    } else {
-        TVPLoadPlugin(TJS_W("xp3filter.dll"));
-        TVPLoadPlugin(TJS_W("hxv4_decoder.dll"));
-        TVPLoadPlugin(TJS_W("varfile.dll"));
-        TVPLoadPlugin(TJS_W("shrinkCopy.dll"));
-        // Some KAG effect scripts use Layer.turnAlpha without a preceding
-        // Plugins.link. Load the bundled provider before any Layer is created.
-        // Repeated explicit links are idempotent in the module registry.
-        if(ncbAutoRegister::HasModule(TJS_W("layerexalpha.dll")))
-            TVPLoadPlugin(TJS_W("layerExAlpha.dll"));
-    }
+    TVPLoadPlugin(TJS_W("xp3filter.dll"));
+    TVPLoadPlugin(TJS_W("hxv4_decoder.dll"));
+    TVPLoadPlugin(TJS_W("varfile.dll"));
+    TVPLoadPlugin(TJS_W("shrinkCopy.dll"));
+    // Some KAG effect scripts use Layer.turnAlpha without a preceding
+    // Plugins.link. Load the bundled provider before any Layer is created.
+    // Repeated explicit links are idempotent in the module registry.
+    if(ncbAutoRegister::HasModule(TJS_W("layerexalpha.dll")))
+        TVPLoadPlugin(TJS_W("layerExAlpha.dll"));
     PluginCallTracer::Instance().LogRegistrationEnd();
 }
 
@@ -868,10 +835,9 @@ void tvpLoadPlugins() {
 
     std::string exepath = ExtractFileDir(TVPNativeProjectDir.AsStdString());
 
-    const bool includeDll = TVPIsAetherAllPluginLoadMode();
-    TVPSearchPluginsAt(list, exepath, includeDll);
-    TVPSearchPluginsAt(list, exepath + "/system", includeDll);
-    TVPSearchPluginsAt(list, exepath + "/plugin", includeDll);
+    TVPSearchPluginsAt(list, exepath);
+    TVPSearchPluginsAt(list, exepath + "/system");
+    TVPSearchPluginsAt(list, exepath + "/plugin");
 
     // sort by filename
     std::sort(list.begin(), list.end());

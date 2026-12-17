@@ -186,15 +186,6 @@ bool ncbAutoRegister::HasModule(const ttstr &_name)
 	return _internal_plugins.find(name) != _internal_plugins.end();
 }
 
-void ncbAutoRegister::LoadAllModules()
-{
-    spdlog::trace("ncbAutoRegister::LoadAllModules: begin ({} modules in map)",
-                  static_cast<int>(_internal_plugins.size()));
-	for (const auto &kv : _internal_plugins)
-		LoadModule(kv.first);
-    spdlog::trace("ncbAutoRegister::LoadAllModules: end");
-}
-
 void ncbAutoRegister::UnloadAllModules()
 {
 	auto loaded = LoadedInternalModules();
