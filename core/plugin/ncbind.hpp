@@ -2163,7 +2163,6 @@ struct ncbAutoRegister {
 	// Register an alternate filename for one canonical in-process module.
 	// Aliases share registration state, avoiding duplicate class registration.
 	static void RegisterModuleAlias(NameT alias, NameT canonical);
-	static void LoadAllModules();
 	static void UnloadAllModules();
 protected:
 	virtual void Regist()   const = 0;

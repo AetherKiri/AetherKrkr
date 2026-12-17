@@ -505,19 +505,6 @@ TEST_CASE("legacy compatibility plugins expose observable behavior") {
     CHECK(touchClass.Type() == tvtObject);
 }
 
-TEST_CASE("plugin load mode defaults to krkrsdl3 and can select all modules") {
-    TVPSetPluginLoadMode(TJS_W("invalid"));
-    CHECK(TVPIsKrkrsdl3PluginLoadMode());
-    CHECK_FALSE(TVPIsAetherAllPluginLoadMode());
-
-    TVPSetPluginLoadMode(TJS_W("aether_all"));
-    CHECK(TVPIsAetherAllPluginLoadMode());
-    CHECK_FALSE(TVPIsKrkrsdl3PluginLoadMode());
-
-    TVPSetPluginLoadMode(TJS_W("krkrsdl3"));
-    CHECK(TVPGetPluginLoadMode() == TJS_W("krkrsdl3"));
-}
-
 TEST_CASE("SQLite scene rows transform text and prefetch following dialogue") {
     ensurePluginRegistryRuntime();
     REQUIRE(ncbAutoRegister::LoadModule(TJS_W("sqlite3.dll")));
