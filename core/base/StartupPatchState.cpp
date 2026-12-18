@@ -187,7 +187,6 @@ void tTVPStartupPatchState::SealAttempt() {
 }
 
 bool tTVPStartupPatchState::RestoreScriptLoader() {
-    if(!attempted_) return false;
     auto *global = engine_->GetGlobalNoAddRef();
     tTJSVariant scripts;
     if(TJS_FAILED(global->PropGet(TJS_MEMBERMUSTEXIST | TJS_IGNOREPROP,
@@ -203,18 +202,26 @@ bool tTVPStartupPatchState::RestoreScriptLoader() {
         return nullptr;
     };
     const auto *original = findLoader(*state_);
-    const auto *partial = findLoader(*attempted_->state_);
-    if(!original || !partial ||
-       original->value.DiscernCompare(partial->value)) return false;
+    if(!original) return false;
     tTJSVariant current;
     if(TJS_FAILED(object->PropGet(TJS_MEMBERMUSTEXIST | TJS_IGNOREPROP,
             TJS_W("execStorage"), nullptr, &current, object)) ||
-       !current.DiscernCompare(partial->value)) return false;
+       current.DiscernCompare(original->value)) return false;
 
-    // A framework-dependent patch can disable script loading before it
-    // fails. Let startup load the missing framework with the prior loader,
-    // while retaining early settings, class definitions and plugin bindings.
-    // PrepareRetry still reconciles the remaining changes before replay.
+    if(attempted_) {
+        // Temporarily undo only the failed patch's own change before retry.
+        const auto *partial = findLoader(*attempted_->state_);
+        if(!partial || !current.DiscernCompare(partial->value)) return false;
+    } else {
+        // A successful mobile patch can still leave a dummy execStorage.
+        // Restore the exact previous binding (possibly a tracing proxy)
+        // before startup.tjs captures it. Keep real filters and hooks.
+        if(original->value.Type() != tvtObject ||
+           !original->value.AsObjectNoAddRef() ||
+           current.Type() != tvtObject) return false;
+        const auto *loader = dynamic_cast<tTJSInterCodeContext *>(current.AsObjectNoAddRef());
+        if(!loader || !loader->IsNoOpFunctionExpression()) return false;
+    }
     const auto status = object->PropSet(
         TJS_MEMBERENSURE | TJS_IGNOREPROP | original->flags,
         TJS_W("execStorage"), nullptr, &original->value, object);

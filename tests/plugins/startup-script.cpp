@@ -56,6 +56,15 @@ public:
         TVPClearStorageCaches();
     }
 
+    void installScripts() {
+        auto *scripts = TVPCreateNativeClass_Scripts();
+        tTJSVariant value(scripts);
+        scripts->Release();
+        auto *global = TVPScriptEngine->GetGlobalNoAddRef();
+        REQUIRE(TJS_SUCCEEDED(global->PropSet(TJS_MEMBERENSURE,
+            TJS_W("Scripts"), nullptr, &value, global)));
+    }
+
     tjs_int value(const tjs_char *expression) {
         tTJSVariant result;
         TVPScriptEngine->EvalExpression(expression, &result);
@@ -161,15 +170,53 @@ TEST_CASE("restored KAG logging does not require a native Win32 debug pad",
     CHECK(fixture.value(TJS_W("savedSettings.logMode")) == 1);
 }
 
+TEST_CASE("startup can wrap the native loader after a successful placeholder patch",
+          "[startup]") {
+    StartupFixture fixture;
+    fixture.installScripts();
+    const auto *patch = TJS_W(
+        "global.patchSetting=42;"
+        "Scripts.execStorage=function(name) { if(name=='') {} };");
+    SECTION("text patch") {
+        fixture.write("patch.tjs", ttstr(patch).AsStdString().c_str());
+    }
+    SECTION("compiled patch") {
+        std::unique_ptr<tTJSBinaryStream> output(
+            TVPCreateStream(TJS_W("patch.tjs"), TJS_BS_WRITE));
+        TVPScriptEngine->CompileScript(patch, output.get(), false, false, false,
+                                       TJS_W("patch.tjs"));
+        output.reset();
+        TVPClearStorageCaches();
+    }
+    SECTION("empty loader") {
+        fixture.write("patch.tjs", "global.patchSetting=42; Scripts.execStorage=function() {};");
+    }
+    SECTION("empty loader with an unused argument") {
+        fixture.write("patch.tjs", "global.patchSetting=42; Scripts.execStorage=function(name) {};");
+    }
+    SECTION("active patch wrapper") {
+        fixture.write("patch.tjs",
+            "global.patchSetting=41; Scripts.original=Scripts.execStorage;"
+            "Scripts.execStorage=function(name) {"
+            " if(name=='') return; global.patchSetting++; Scripts.original(name); };");
+    }
+    fixture.write("startup.tjs",
+        "Scripts.savedLoader=Scripts.execStorage;"
+        "Scripts.execStorage=function(name) { global.startupRuns++; Scripts.savedLoader(name); };"
+        "Scripts.execStorage('system/Initialize.tjs');");
+    fixture.write("system/Initialize.tjs",
+        "global.fallbackRuns++; global.settingAtInit=patchSetting; global.kag=%[];");
+    REQUIRE_NOTHROW(TVPExecuteStartupScript());
+    CHECK(TVPStartupSuccess);
+    CHECK(fixture.value(TJS_W("startupRuns")) == 1);
+    CHECK(fixture.value(TJS_W("fallbackRuns")) == 1);
+    CHECK(fixture.value(TJS_W("settingAtInit")) == 42);
+}
+
 TEST_CASE("an incomplete root patch cannot disable framework script loading",
           "[startup]") {
     StartupFixture fixture;
-    auto *scripts = TVPCreateNativeClass_Scripts();
-    tTJSVariant value(scripts);
-    scripts->Release();
-    auto *global = TVPScriptEngine->GetGlobalNoAddRef();
-    REQUIRE(TJS_SUCCEEDED(global->PropSet(TJS_MEMBERENSURE,
-        TJS_W("Scripts"), nullptr, &value, global)));
+    fixture.installScripts();
     TVPScriptEngine->ExecScript(TJS_W("var patchRuns=0, patchCompleted=0;"));
     const auto *patch = TJS_W(
         "global.patchRuns=global.patchRuns+1; global.earlySetting=42;"
@@ -270,12 +317,7 @@ TEST_CASE("a deferred patch can enter KAG through a missing root shim",
 TEST_CASE("deferred patches can reapply framework method hooks without recursion",
           "[startup]") {
     StartupFixture fixture;
-    auto *scripts = TVPCreateNativeClass_Scripts();
-    tTJSVariant scriptsValue(scripts);
-    scripts->Release();
-    auto *global = TVPScriptEngine->GetGlobalNoAddRef();
-    REQUIRE(TJS_SUCCEEDED(global->PropSet(TJS_MEMBERENSURE,
-        TJS_W("Scripts"), nullptr, &scriptsValue, global)));
+    fixture.installScripts();
     TVPScriptEngine->ExecScript(TJS_W("var hookCalls=0, baseCalls=0;"));
     const ttstr hook = TJS_W(
         "function installWorkerHook(cls) {"
