@@ -555,6 +555,9 @@ namespace TJS {
                 CodeArea[2] == VM_RET;
         }
 
+        // Also recognizes an unused argument and an empty conditional.
+        [[nodiscard]] bool IsNoOpFunctionExpression() const;
+
         // Conservative identity check for a recompiled method wrapper.
         // Requires identical executable data and a direct call to the alias
         // on this (or the this/global proxy); source filenames may differ.

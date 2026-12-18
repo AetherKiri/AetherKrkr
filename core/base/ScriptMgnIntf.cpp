@@ -4326,6 +4326,8 @@ void TVPExecuteStartupScript() {
             auto originalBindings = std::make_unique<tTVPStartupPatchState>(TVPScriptEngine, true);
             try {
                 TVPExecuteStorage(patch);
+                if(originalBindings->RestoreScriptLoader())
+                    spdlog::info("Restored Scripts.execStorage over no-op startup patch");
                 const auto restored = originalBindings->RestoreNativeLayerEffects();
                 if(restored) spdlog::info("Kept {} native Layer effects over empty patch methods", restored);
             } catch(const TJS::eTJSScriptError &e) {
