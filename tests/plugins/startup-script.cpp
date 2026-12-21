@@ -81,6 +81,29 @@ private:
 };
 } // namespace
 
+TEST_CASE("only loose application patches run before and after startup",
+          "[startup][storage]") {
+    StartupFixture fixture;
+    fixture.write("system/patch.tjs", "global.order += 'wrong';");
+    fixture.write("system/AfterStartup.tjs", "global.order += 'wrong';");
+    fixture.write("startup.tjs", "global.order += 'startup';");
+    TVPScriptEngine->ExecScript(TJS_W("var order = '';"));
+    const ttstr system = TVPGetAppPath() + TJS_W("system/");
+    TVPAddAutoPath(system);
+    SECTION("search paths alone do not provide startup hooks") {
+        CHECK(TVPIsExistentStorage(TJS_W("patch.tjs")));
+        CHECK_NOTHROW(TVPExecuteStartupScript());
+        CHECK(fixture.value(TJS_W("order == 'startup'")) == 1);
+    }
+    SECTION("each application hook runs once") {
+        fixture.write("patch.tjs", "global.order += 'before-';");
+        fixture.write("AfterStartup.tjs", "global.order += '-after';");
+        CHECK_NOTHROW(TVPExecuteStartupScript());
+        CHECK(fixture.value(TJS_W("order == 'before-startup-after'")) == 1);
+    }
+    TVPRemoveAutoPath(system);
+}
+
 TEST_CASE("startup errors preserve the original failure without restarting KAG",
           "[startup]") {
     StartupFixture fixture;

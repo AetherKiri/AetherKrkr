@@ -167,6 +167,58 @@ TEST_CASE("a selected patch can start a renamed 7z project", "[storage][startup]
     CHECK(TVPGetPlacedPath(TJS_W("unrelated.txt")).IsEmpty());
 }
 
+TEST_CASE("app directory script probes distinguish automatic and explicit paths",
+          "[storage][startup]") {
+    ArchiveProject project;
+    project.archive("data.xp3", {{"startup.tjs", "startup"},
+                                 {"system/helper.tjs", "framework"},
+                                 {"system/installed.tjs", "packaged"},
+                                 {"system/asset.txt", "asset"}});
+    project.archive("patch.xp3", {{"system/extra.tjs", "extra"}});
+    project.loose("installed.tjs", "installed");
+    SECTION("archive project") { project.select("data.xp3"); }
+    SECTION("directory project") { project.select(""); }
+
+    const ttstr probe = TVPGetAppPath() + TJS_W("Helper.tjs");
+    CHECK_FALSE(TVPIsExistentStorage(probe));
+    CHECK(project.read(TJS_W("Helper.tjs")) == "framework");
+    CHECK(project.read(TJS_W("system/helper.tjs")) == "framework");
+    CHECK(TVPGetPlacedPath(probe).IsEmpty());
+    CHECK(project.read(project.storage("installed.tjs").c_str()) == "installed");
+    CHECK(project.read(project.storage("asset.txt").c_str()) == "asset");
+
+    // Explicit registration during startup must invalidate the cached miss.
+    const ttstr system = project.storage("data.xp3>system/");
+    TVPAddAutoPath(system);
+    CHECK(project.read(probe.c_str()) == "framework");
+    TVPBoostAutoMountPaths();
+    CHECK_FALSE(TVPIsExistentStorage(project.storage("extra.tjs")));
+    TVPRemoveAutoPath(system);
+    CHECK_FALSE(TVPIsExistentStorage(probe));
+}
+
+TEST_CASE("app script path order follows registration across patch boosts",
+          "[storage][startup]") {
+    ArchiveProject project;
+    project.archive("data.xp3", {{"startup.tjs", "startup"},
+                                 {"system/helper.tjs", "framework"}});
+    project.archive("patch.xp3", {{"system/helper.tjs", "patch"}});
+    project.select("data.xp3");
+    const ttstr probe = project.storage("helper.tjs");
+    const ttstr patch = project.storage("patch.xp3>system/");
+    const ttstr framework = project.storage("data.xp3>system/");
+    TVPAddAutoPath(patch);
+    TVPAddAutoPath(framework);
+    CHECK(project.read(probe.c_str()) == "framework");
+    TVPAddAutoPath(patch);
+    CHECK(project.read(probe.c_str()) == "framework");
+    TVPBoostAutoMountPaths();
+    CHECK(project.read(probe.c_str()) == "framework");
+    CHECK(project.read(TJS_W("helper.tjs")) == "patch");
+    TVPRemoveAutoPath(framework);
+    CHECK(project.read(probe.c_str()) == "patch");
+}
+
 TEST_CASE("loose KAG Project translations override archive-qualified resources",
           "[storage][startup]") {
     ArchiveProject project;

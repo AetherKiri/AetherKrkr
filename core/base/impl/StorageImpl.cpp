@@ -1687,7 +1687,7 @@ static bool TVPMountArchiveAutoPaths(const ttstr &archivePath,
             static_cast<tjs_int>(d.size()));
         const ttstr autoPath = archiveBase + dirStr;
         try {
-            TVPAddAutoPath(autoPath);
+            TVPAddAutoMountedPath(autoPath);
             if(priorityArchive)
                 TVPAutoMountedPaths.push_back(
                     TVPNormalizeStorageName(autoPath));
@@ -1864,7 +1864,7 @@ void TVPBoostAutoMountPaths() {
 
     size_t moved = 0;
     for(const auto &p : TVPAutoMountedPaths) {
-        TVPAddAutoPath(p);
+        TVPAddAutoMountedPath(p);
         moved++;
     }
     TVPAutoMountedPaths.clear();
