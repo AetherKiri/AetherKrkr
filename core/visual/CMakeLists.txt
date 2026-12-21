@@ -138,6 +138,9 @@ target_link_libraries(${PROJECT_NAME} PUBLIC
     $<IF:$<TARGET_EXISTS:libjpeg-turbo::turbojpeg>,libjpeg-turbo::turbojpeg,libjpeg-turbo::turbojpeg-static>
 )
 
+find_package(JPEG REQUIRED)
+target_link_libraries(${PROJECT_NAME} PRIVATE JPEG::JPEG)
+
 set(OpenCV_ROOT "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share/opencv4")
 find_package(OpenCV REQUIRED)
 target_link_libraries(${PROJECT_NAME} PUBLIC
@@ -164,6 +167,7 @@ if(NOT WIN32)
     # codec archives. Image decoding is on the script thread for legacy KAG
     # paths, and the vcpkg Debug PNG/JPEG/Zlib builds dominate long frames.
     foreach(_codec_target PNG::PNG ZLIB::ZLIB Freetype::Freetype
+                           JPEG::JPEG
                            libjpeg-turbo::turbojpeg
                            libjpeg-turbo::turbojpeg-static)
         if(TARGET ${_codec_target})
