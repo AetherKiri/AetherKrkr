@@ -203,6 +203,9 @@ bool TVPCheckStartupArg() {
 
 int TVPShowSimpleMessageBox(const ttstr &text, const ttstr &caption,
                             const std::vector<ttstr> &vecButtons) {
+    int hostResult = 0;
+    if(TVPTryHostMessageBox(text, caption, vecButtons, hostResult))
+        return hostResult;
     // there has no implement under android
     switch(vecButtons.size()) {
         case 1:
@@ -463,6 +466,9 @@ bool TVP_utime(const char *name, time_t modtime) {
 int TVPShowSimpleInputBox(ttstr &text, const ttstr &caption,
                           const ttstr &prompt,
                           const std::vector<ttstr> &vecButtons) {
+    int hostResult = 0;
+    if(TVPTryHostInputBox(text, caption, prompt, vecButtons, hostResult))
+        return hostResult;
     spdlog::get("core")->warn(
         "windows platform simple input box not implement");
     return 0;

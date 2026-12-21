@@ -27,6 +27,10 @@ TJS_EXP_FUNC_DEF(void, TVPAddLog, (const ttstr &line));
 
 TJS_EXP_FUNC_DEF(void, TVPAddImportantLog, (const ttstr &line));
 
+TJS_EXP_FUNC_DEF(ttstr, TVPPrettyPrint,
+                 (const tTJSVariant &variant, int depth = 2,
+                  bool compact = false));
+
 extern ttstr TVPGetLastLog(tjs_uint n);
 
 extern iTJSConsoleOutput *TVPGetTJS2ConsoleOutputGateway();

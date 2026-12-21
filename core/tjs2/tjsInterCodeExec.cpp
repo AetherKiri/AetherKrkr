@@ -45,13 +45,23 @@ namespace TJS {
         std::mutex TJSHostDebugHookMutex;
         std::atomic<TJSHostDebugLineHook> TJSHostDebugHook{nullptr};
         void *TJSHostDebugHookData = nullptr;
+        std::atomic<TJSHostDebugEventHook> TJSHostDebugEventHookPtr{nullptr};
+        void *TJSHostDebugEventHookData = nullptr;
         thread_local unsigned TJSHostDebugCallDepth = 0;
+        thread_local bool TJSHostDebugExceptionNotified = false;
 
         class TJSHostDebugExecutionScope {
         public:
             TJSHostDebugExecutionScope() { ++TJSHostDebugCallDepth; }
             ~TJSHostDebugExecutionScope() { --TJSHostDebugCallDepth; }
         };
+
+        bool TJSIsHostDebugActive() {
+            return TJSHostDebugHook.load(std::memory_order_acquire) !=
+                       nullptr ||
+                   TJSHostDebugEventHookPtr.load(std::memory_order_acquire) !=
+                       nullptr;
+        }
 
         bool TJSGetHostDebugLineHook(TJSHostDebugLineHook &hook,
                                      void *&userData) {
@@ -61,6 +71,17 @@ namespace TJS {
             std::lock_guard<std::mutex> lock(TJSHostDebugHookMutex);
             hook = TJSHostDebugHook.load(std::memory_order_relaxed);
             userData = TJSHostDebugHookData;
+            return hook != nullptr;
+        }
+
+        bool TJSGetHostDebugEventHook(TJSHostDebugEventHook &hook,
+                                      void *&userData) {
+            hook = TJSHostDebugEventHookPtr.load(std::memory_order_acquire);
+            if(!hook)
+                return false;
+            std::lock_guard<std::mutex> lock(TJSHostDebugHookMutex);
+            hook = TJSHostDebugEventHookPtr.load(std::memory_order_relaxed);
+            userData = TJSHostDebugEventHookData;
             return hook != nullptr;
         }
     } // namespace
@@ -73,6 +94,16 @@ namespace TJS {
 
     void TJSClearHostDebugLineHook() {
         TJSSetHostDebugLineHook(nullptr, nullptr);
+    }
+
+    void TJSSetHostDebugEventHook(TJSHostDebugEventHook hook, void *userData) {
+        std::lock_guard<std::mutex> lock(TJSHostDebugHookMutex);
+        TJSHostDebugEventHookData = userData;
+        TJSHostDebugEventHookPtr.store(hook, std::memory_order_release);
+    }
+
+    void TJSClearHostDebugEventHook() {
+        TJSSetHostDebugEventHook(nullptr, nullptr);
     }
 
     //---------------------------------------------------------------------------
@@ -1606,10 +1637,8 @@ namespace TJS {
                 TJSWarnIfObjectIsDeleting(CachedTJSEngine->GetConsoleOutput(),
                                           objthis);
 
-#ifdef _DEBUG
-            ScopeKey oldkey;
-            tTJSVariant *oldra = nullptr;
-#endif // _DEBUG
+            ScopeKey oldkey = DebuggerScopeKey;
+            tTJSVariant *oldra = DebuggerRegisterArea;
             try {
                 TJSTraceExecArgs(this, objthis, args, numargs, FuncDeclArgCount,
                                  FuncDeclCollapseBase);
@@ -1660,8 +1689,16 @@ namespace TJS {
                 }
 
                 // execute
+                if(TJSIsHostDebugActive()) {
+                    TJSDebuggerGetScopeKey(
+                        DebuggerScopeKey, GetClassName().c_str(), GetName(),
+                        Block ? Block->GetName() : nullptr, start_ip);
+                    DebuggerRegisterArea = ra;
+                }
                 ExecuteCode(ra, start_ip, args, numargs, result);
             } catch(...) {
+                DebuggerScopeKey = oldkey;
+                DebuggerRegisterArea = oldra;
                 ra[-2].Clear(); // at least we must clear the object
                                 // placed at local stack
                 TJSVariantArrayStack->Deallocate(num_alloc, regs);
@@ -1670,10 +1707,8 @@ namespace TJS {
                 throw;
             }
 
-#ifdef _DEBUG
             DebuggerScopeKey = oldkey;
             DebuggerRegisterArea = oldra;
-#endif // _DEBUG
             ra[-2].Clear(); // at least we must clear the object
                             // placed at local stack
 
@@ -1824,19 +1859,36 @@ namespace TJS {
                 codesave = code;
                 TJSHostDebugLineHook hostDebugHook = nullptr;
                 void *hostDebugUserData = nullptr;
-                if(TJSGetHostDebugLineHook(hostDebugHook, hostDebugUserData) &&
+                TJSHostDebugEventHook hostDebugEventHook = nullptr;
+                void *hostDebugEventUserData = nullptr;
+                const bool hasLineHook =
+                    TJSGetHostDebugLineHook(hostDebugHook, hostDebugUserData);
+                const bool hasEventHook = TJSGetHostDebugEventHook(
+                    hostDebugEventHook, hostDebugEventUserData);
+                if((hasLineHook || hasEventHook) && Block &&
                    Block->GetScript()) {
                     const tjs_int sourcePos = CodePosToSrcPos(code - CodeArea);
                     const tjs_int line = Block->SrcPosToLine(sourcePos) + 1;
                     if(line != lastHostDebugLine) {
                         lastHostDebugLine = line;
+                        TJSHostDebugExceptionNotified = false;
                         const std::string sourceName =
                             ttstr(Block->GetName()).AsStdString();
                         const std::string contextDescription =
                             GetShortDescriptionWithClassName().AsStdString();
-                        hostDebugHook(sourceName.c_str(), line,
-                                      contextDescription.c_str(),
-                                      TJSHostDebugCallDepth, hostDebugUserData);
+                        if(hasLineHook) {
+                            hostDebugHook(sourceName.c_str(), line,
+                                          contextDescription.c_str(),
+                                          TJSHostDebugCallDepth,
+                                          hostDebugUserData);
+                        }
+                        if(hasEventHook) {
+                            hostDebugEventHook(
+                                TJSHostDebugEventType::Line, sourceName.c_str(),
+                                line, contextDescription.c_str(),
+                                TJSHostDebugCallDepth, this, nullptr, nullptr,
+                                hostDebugEventUserData);
+                        }
                     }
                 }
                 if(TJSReplayTraceEnabled()) {
@@ -2315,11 +2367,36 @@ namespace TJS {
                     case VM_EXTRY:
                         return code + 1 - CodeArea; // same as ret
 
-                    case VM_THROW:
+                    case VM_THROW: {
+                        TJSHostDebugEventHook eventHook = nullptr;
+                        void *eventUserData = nullptr;
+                        if(!tryCatch && !TJSHostDebugExceptionNotified &&
+                           TJSGetHostDebugEventHook(eventHook, eventUserData)) {
+                            TJSHostDebugExceptionNotified = true;
+                            const tjs_int sourcePos =
+                                CodePosToSrcPos(code - CodeArea);
+                            const tjs_int line =
+                                (Block && Block->GetScript())
+                                    ? (Block->SrcPosToLine(sourcePos) + 1)
+                                    : 0;
+                            const std::string sourceName =
+                                Block ? ttstr(Block->GetName()).AsStdString()
+                                      : std::string();
+                            const std::string contextDescription =
+                                GetShortDescriptionWithClassName()
+                                    .AsStdString();
+                            eventHook(TJSHostDebugEventType::Exception,
+                                      sourceName.c_str(), line,
+                                      contextDescription.c_str(),
+                                      TJSHostDebugCallDepth, this,
+                                      &TJS_GET_VM_REG(ra, code[1]), nullptr,
+                                      eventUserData);
+                        }
                         ThrowScriptException(TJS_GET_VM_REG(ra, code[1]), Block,
                                              CodePosToSrcPos(code - CodeArea));
                         code += 2; // actually here not proceed...
                         break;
+                    }
 
                     case VM_CHGTHIS:
                         TJS_GET_VM_REG(ra, code[1])
@@ -2344,10 +2421,33 @@ namespace TJS {
                         code++;
                         break;
 
-                    case VM_DEBUGGER:
-                        TJSNativeDebuggerBreak();
+                    case VM_DEBUGGER: {
+                        TJSHostDebugEventHook eventHook = nullptr;
+                        void *eventUserData = nullptr;
+                        if(TJSGetHostDebugEventHook(eventHook, eventUserData)) {
+                            const tjs_int sourcePos =
+                                CodePosToSrcPos(code - CodeArea);
+                            const tjs_int line =
+                                (Block && Block->GetScript())
+                                    ? (Block->SrcPosToLine(sourcePos) + 1)
+                                    : 0;
+                            const std::string sourceName =
+                                Block ? ttstr(Block->GetName()).AsStdString()
+                                      : std::string();
+                            const std::string contextDescription =
+                                GetShortDescriptionWithClassName()
+                                    .AsStdString();
+                            eventHook(TJSHostDebugEventType::Break,
+                                      sourceName.c_str(), line,
+                                      contextDescription.c_str(),
+                                      TJSHostDebugCallDepth, this, nullptr,
+                                      nullptr, eventUserData);
+                        } else {
+                            TJSNativeDebuggerBreak();
+                        }
                         code++;
                         break;
+                    }
 
                     default:
                         ThrowInvalidVMCode();
@@ -2356,6 +2456,28 @@ namespace TJS {
         } catch(eTJSSilent &) {
             throw;
         } catch(eTJSScriptError &e) {
+            TJSHostDebugEventHook eventHook = nullptr;
+            void *eventUserData = nullptr;
+            if(!tryCatch && !TJSHostDebugExceptionNotified &&
+               TJSGetHostDebugEventHook(eventHook, eventUserData)) {
+                TJSHostDebugExceptionNotified = true;
+                const tjs_int sourcePos =
+                    CodeArea ? CodePosToSrcPos(codesave - CodeArea) : -1;
+                const tjs_int line =
+                    (Block && Block->GetScript() && sourcePos >= 0)
+                        ? (Block->SrcPosToLine(sourcePos) + 1)
+                        : 0;
+                const std::string sourceName =
+                    Block ? ttstr(Block->GetName()).AsStdString()
+                          : std::string();
+                const std::string contextDescription =
+                    GetShortDescriptionWithClassName().AsStdString();
+                const std::string message = e.GetMessage().AsStdString();
+                eventHook(TJSHostDebugEventType::Exception, sourceName.c_str(),
+                          line, contextDescription.c_str(),
+                          TJSHostDebugCallDepth, this, nullptr, message.c_str(),
+                          eventUserData);
+            }
             if(tryCatch &&
                (TJSSceneTraceEnabled() || TJSReplayTraceEnabled())) {
                 const std::string desc =
@@ -2371,6 +2493,28 @@ namespace TJS {
             e.AddTrace(this, codesave - CodeArea);
             throw;
         } catch(eTJS &e) {
+            TJSHostDebugEventHook eventHook = nullptr;
+            void *eventUserData = nullptr;
+            if(!tryCatch && !TJSHostDebugExceptionNotified &&
+               TJSGetHostDebugEventHook(eventHook, eventUserData)) {
+                TJSHostDebugExceptionNotified = true;
+                const tjs_int sourcePos =
+                    CodeArea ? CodePosToSrcPos(codesave - CodeArea) : -1;
+                const tjs_int line =
+                    (Block && Block->GetScript() && sourcePos >= 0)
+                        ? (Block->SrcPosToLine(sourcePos) + 1)
+                        : 0;
+                const std::string sourceName =
+                    Block ? ttstr(Block->GetName()).AsStdString()
+                          : std::string();
+                const std::string contextDescription =
+                    GetShortDescriptionWithClassName().AsStdString();
+                const std::string message = e.GetMessage().AsStdString();
+                eventHook(TJSHostDebugEventType::Exception, sourceName.c_str(),
+                          line, contextDescription.c_str(),
+                          TJSHostDebugCallDepth, this, nullptr, message.c_str(),
+                          eventUserData);
+            }
             if(tryCatch) {
                 if(TJSSceneTraceEnabled() || TJSReplayTraceEnabled()) {
                     const std::string desc =

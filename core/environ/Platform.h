@@ -32,6 +32,35 @@ int TVPShowSimpleInputBox(ttstr &text, const ttstr &caption,
                           const ttstr &prompt,
                           const std::vector<ttstr> &vecButtons);
 
+struct TVPHostModalHandlers {
+    int (*message_box)(const char *captionUtf8, const char *textUtf8,
+                       const char *const *buttonsUtf8, size_t buttonCount,
+                       void *userData) = nullptr;
+    int (*input_box)(const char *captionUtf8, const char *promptUtf8,
+                     std::string &valueUtf8, const char *const *buttonsUtf8,
+                     size_t buttonCount, void *userData) = nullptr;
+    bool (*file_selector)(const char *titleUtf8, const char *initialNameUtf8,
+                          const char *initialDirUtf8, bool isSave,
+                          std::string &selectedPathUtf8,
+                          void *userData) = nullptr;
+    bool (*script_exception)(const char *messageUtf8, const char *traceUtf8,
+                             const char *sourceUtf8, int line,
+                             void *userData) = nullptr;
+    void *user_data = nullptr;
+};
+
+void TVPSetHostModalHandlers(const TVPHostModalHandlers *handlers);
+bool TVPTryHostMessageBox(const ttstr &text, const ttstr &caption,
+                          const std::vector<ttstr> &vecButtons, int &outResult);
+bool TVPTryHostInputBox(ttstr &text, const ttstr &caption, const ttstr &prompt,
+                        const std::vector<ttstr> &vecButtons, int &outResult);
+bool TVPTryHostFileSelector(const std::string &title,
+                            const std::string &initialName,
+                            const std::string &initialDir, bool isSave,
+                            std::string &outPath);
+bool TVPTryHostScriptException(const ttstr &message, const ttstr &trace,
+                               const ttstr &source, int line);
+
 std::vector<std::string> TVPGetDriverPath();
 std::string TVPGetDefaultFileDir();
 std::vector<std::string> TVPGetAppStoragePath();

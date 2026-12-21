@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <assert.h>
@@ -159,6 +160,101 @@ static bool TVPEnvironmentFlagEnabled(const char *name) {
            std::strcmp(value, "false") != 0 &&
            std::strcmp(value, "off") != 0 &&
            std::strcmp(value, "no") != 0;
+}
+
+namespace {
+    std::mutex gHostModalHandlersMutex;
+    TVPHostModalHandlers gHostModalHandlers;
+    bool gHasHostModalHandlers = false;
+
+    bool CopyHostModalHandlers(TVPHostModalHandlers &out) {
+        std::lock_guard<std::mutex> lock(gHostModalHandlersMutex);
+        if(!gHasHostModalHandlers)
+            return false;
+        out = gHostModalHandlers;
+        return true;
+    }
+} // namespace
+
+void TVPSetHostModalHandlers(const TVPHostModalHandlers *handlers) {
+    std::lock_guard<std::mutex> lock(gHostModalHandlersMutex);
+    if(handlers) {
+        gHostModalHandlers = *handlers;
+        gHasHostModalHandlers = true;
+    } else {
+        gHostModalHandlers = TVPHostModalHandlers{};
+        gHasHostModalHandlers = false;
+    }
+}
+
+bool TVPTryHostMessageBox(const ttstr &text, const ttstr &caption,
+                          const std::vector<ttstr> &vecButtons,
+                          int &outResult) {
+    TVPHostModalHandlers handlers;
+    if(!CopyHostModalHandlers(handlers) || !handlers.message_box)
+        return false;
+    const std::string captionUtf8 = caption.AsStdString();
+    const std::string textUtf8 = text.AsStdString();
+    std::vector<std::string> buttonStrings;
+    std::vector<const char *> buttonPtrs;
+    buttonStrings.reserve(vecButtons.size());
+    buttonPtrs.reserve(vecButtons.size());
+    for(const ttstr &btn : vecButtons) {
+        buttonStrings.push_back(btn.AsStdString());
+        buttonPtrs.push_back(buttonStrings.back().c_str());
+    }
+    outResult = handlers.message_box(
+        captionUtf8.c_str(), textUtf8.c_str(), buttonPtrs.data(),
+        buttonPtrs.size(), handlers.user_data);
+    return true;
+}
+
+bool TVPTryHostInputBox(ttstr &text, const ttstr &caption, const ttstr &prompt,
+                        const std::vector<ttstr> &vecButtons, int &outResult) {
+    TVPHostModalHandlers handlers;
+    if(!CopyHostModalHandlers(handlers) || !handlers.input_box)
+        return false;
+    const std::string captionUtf8 = caption.AsStdString();
+    const std::string promptUtf8 = prompt.AsStdString();
+    std::string valueUtf8 = text.AsStdString();
+    std::vector<std::string> buttonStrings;
+    std::vector<const char *> buttonPtrs;
+    buttonStrings.reserve(vecButtons.size());
+    buttonPtrs.reserve(vecButtons.size());
+    for(const ttstr &btn : vecButtons) {
+        buttonStrings.push_back(btn.AsStdString());
+        buttonPtrs.push_back(buttonStrings.back().c_str());
+    }
+    outResult = handlers.input_box(
+        captionUtf8.c_str(), promptUtf8.c_str(), valueUtf8, buttonPtrs.data(),
+        buttonPtrs.size(), handlers.user_data);
+    text = ttstr(valueUtf8);
+    return true;
+}
+
+bool TVPTryHostFileSelector(const std::string &title,
+                            const std::string &initialName,
+                            const std::string &initialDir, bool isSave,
+                            std::string &outPath) {
+    TVPHostModalHandlers handlers;
+    if(!CopyHostModalHandlers(handlers) || !handlers.file_selector)
+        return false;
+    return handlers.file_selector(title.c_str(), initialName.c_str(),
+                                  initialDir.c_str(), isSave, outPath,
+                                  handlers.user_data);
+}
+
+bool TVPTryHostScriptException(const ttstr &message, const ttstr &trace,
+                               const ttstr &source, int line) {
+    TVPHostModalHandlers handlers;
+    if(!CopyHostModalHandlers(handlers) || !handlers.script_exception)
+        return false;
+    const std::string messageUtf8 = message.AsStdString();
+    const std::string traceUtf8 = trace.AsStdString();
+    const std::string sourceUtf8 = source.AsStdString();
+    return handlers.script_exception(messageUtf8.c_str(), traceUtf8.c_str(),
+                                     sourceUtf8.c_str(), line,
+                                     handlers.user_data);
 }
 
 bool TVPShouldAutoAcknowledgeMessageBox(const ttstr &caption,

@@ -38,6 +38,7 @@
 #include "Random.h"
 #include "tjsRandomGenerator.h"
 #include "SysInitIntf.h"
+#include "Platform.h"
 #include "PhaseVocoderFilter.h"
 #include "BasicDrawDevice.h"
 #if defined(__ANDROID__)
@@ -4755,6 +4756,15 @@ static void TVPTerminateAfterScriptException(const ttstr &reason) {
 
 //---------------------------------------------------------------------------
 void TVPShowScriptException(eTJS &e) {
+    if(TVPTryHostScriptException(e.GetMessage(), ttstr(), ttstr(), 0)) {
+        ttstr errstr =
+            (ttstr(TVPScriptExceptionRaised) + TJS_W("\n") + e.GetMessage());
+        TVPAddLog(errstr);
+        spdlog::error("TVPShowScriptException (host-handled):\n{}",
+                      errstr.AsStdString());
+        spdlog::default_logger()->flush();
+        return;
+    }
     TVPSetSystemEventDisabledState(true);
     TVPOnError();
 
@@ -4774,6 +4784,24 @@ void TVPShowScriptException(eTJS &e) {
 
 //---------------------------------------------------------------------------
 void TVPShowScriptException(eTJSScriptError &e) {
+    const tjs_char *hostScriptName = e.GetBlockName();
+    if(TVPTryHostScriptException(
+           e.GetMessage(), e.GetTrace(),
+           hostScriptName ? ttstr(hostScriptName) : ttstr(),
+           static_cast<int>(e.GetSourceLine()))) {
+        ttstr errstr =
+            (ttstr(TVPScriptExceptionRaised) + TJS_W("\n") + e.GetMessage());
+        TVPAddLog(errstr);
+        if(e.GetTrace().GetLen() != 0)
+            TVPAddLog(ttstr(TJS_W("trace : ")) + e.GetTrace());
+        spdlog::error("TVPShowScriptException (host-handled):\n{}",
+                      errstr.AsStdString());
+        if(e.GetTrace().GetLen() != 0)
+            spdlog::error("TVPShowScriptException trace:\n{}",
+                          e.GetTrace().AsStdString());
+        spdlog::default_logger()->flush();
+        return;
+    }
     TVPSetSystemEventDisabledState(true);
     TVPOnError();
 

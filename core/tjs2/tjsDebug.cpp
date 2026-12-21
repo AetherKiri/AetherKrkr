@@ -14,6 +14,7 @@
 #include "tjsDebug.h"
 #include "tjsHashSearch.h"
 #include "tjsInterCodeGen.h"
+#include "tjsScriptBlock.h"
 #include "tjsGlobalStringMap.h"
 
 namespace TJS {
@@ -617,6 +618,56 @@ namespace TJS {
             Stack[top].CodePtr = codeptr;
         }
 
+        void GetFrames(std::vector<TJSStackFrame> &out) const {
+            out.clear();
+            for(tjs_int top = static_cast<tjs_int>(Stack.size()) - 1; top >= 0;
+                --top) {
+                const tTJSStackRecord &rec = Stack[static_cast<size_t>(top)];
+                if(rec.InTry || !rec.Context)
+                    continue;
+
+                TJSStackFrame frame;
+                frame.ctx = rec.Context;
+                frame.line = -1;
+
+                tTJSScriptBlock *blk = rec.Context->GetBlock();
+                if(blk) {
+                    const tjs_char *nm = blk->GetName();
+                    if(nm)
+                        frame.filename = nm;
+                }
+
+                const ttstr cls = rec.Context->GetClassName();
+                const tjs_char *fname = rec.Context->GetName();
+                std::u16string disp;
+                if(!cls.IsEmpty()) {
+                    disp = cls.c_str();
+                    disp.push_back(u'.');
+                    disp += fname ? fname : u"(anon)";
+                } else if(fname) {
+                    disp = fname;
+                } else {
+                    disp = u"(top)";
+                }
+                frame.funcname = std::move(disp);
+
+                if(rec.CodeBase && rec.CodePtr && blk) {
+                    const tjs_int offset =
+                        static_cast<tjs_int>(*rec.CodePtr - rec.CodeBase);
+                    if(offset >= 0) {
+                        const tjs_int srcpos =
+                            rec.Context->CodePosToSrcPos(offset);
+                        if(srcpos >= 0) {
+                            frame.line =
+                                static_cast<int>(blk->SrcPosToLine(srcpos) + 1);
+                        }
+                    }
+                }
+
+                out.push_back(std::move(frame));
+            }
+        }
+
         ttstr GetTraceString(tjs_int limit, const tjs_char *delimiter) {
             // get stack trace string
             if(delimiter == nullptr)
@@ -690,6 +741,14 @@ namespace TJS {
             return TJSStackTracer->GetTraceString(limit, delimiter);
         else
             return {};
+    }
+
+    //---------------------------------------------------------------------------
+    void TJSGetStackTraceFrames(std::vector<TJSStackFrame> &out) {
+        if(TJSStackTracer)
+            TJSStackTracer->GetFrames(out);
+        else
+            out.clear();
     }
 
 } // namespace TJS

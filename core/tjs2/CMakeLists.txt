@@ -94,6 +94,7 @@ target_sources(${PROJECT_NAME} PRIVATE
     tjsNative.cpp
     tjsRandomGenerator.cpp
     tjsDebug.cpp
+    tjsDebuggerSymbols.cpp
     tjsRegExp.cpp
     tjsBinarySerializer.cpp
     tjsInterCodeGen.cpp

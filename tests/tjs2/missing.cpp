@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "tjs.h"
+#include "tjsDebug.h"
 #include "tjsError.h"
 #include "tjsInterCodeGen.h"
 #include "tjsHostDebug.h"
@@ -71,6 +72,109 @@ TEST_CASE("TJS host debug hook reports source line transitions") {
         CHECK_FALSE(lines[i].context.empty());
         CHECK(lines[i].depth >= 1);
     }
+}
+
+namespace {
+
+struct EventDebugCapture {
+    bool captured_locals = false;
+    bool saw_param = false;
+    bool saw_local = false;
+    int param_value = 0;
+    int local_value = 0;
+    size_t max_frames = 0;
+    bool saw_inner_frame = false;
+    bool saw_outer_frame = false;
+    bool saw_break = false;
+    bool saw_exception = false;
+};
+
+void CaptureHostDebugEvent(TJS::TJSHostDebugEventType event_type,
+                           const char * /*source*/, int line,
+                           const char *context, unsigned /*depth*/,
+                           TJS::tTJSInterCodeContext *ctx,
+                           const tTJSVariant * /*exception_value*/,
+                           const char * /*exception_message*/, void *data) {
+    auto *capture = static_cast<EventDebugCapture *>(data);
+    if(event_type == TJS::TJSHostDebugEventType::Break) {
+        capture->saw_break = true;
+        return;
+    }
+    if(event_type == TJS::TJSHostDebugEventType::Exception) {
+        capture->saw_exception = true;
+        return;
+    }
+    if(context && std::string(context).find("innerDebugFn") != std::string::npos &&
+       line == 3 && ctx && !capture->captured_locals) {
+        capture->captured_locals = true;
+        std::vector<TJS::TJSDebuggerVar> locals;
+        TJS::TJSDebuggerGetLocalVariables(ctx->GetDebuggerScopeKey(),
+                                          ctx->GetDebuggerRegisterArea(),
+                                          locals);
+        for(const auto &var : locals) {
+            if(var.name == u"argVal") {
+                capture->saw_param = true;
+                capture->param_value = static_cast<int>(var.value.AsInteger());
+            } else if(var.name == u"sum") {
+                capture->saw_local = true;
+                capture->local_value = static_cast<int>(var.value.AsInteger());
+            }
+        }
+        std::vector<TJS::TJSStackFrame> frames;
+        TJS::TJSGetStackTraceFrames(frames);
+        capture->max_frames = frames.size();
+        for(const auto &frame : frames) {
+            if(frame.funcname == u"global.innerDebugFn")
+                capture->saw_inner_frame = true;
+            if(frame.funcname == u"global.outerDebugFn")
+                capture->saw_outer_frame = true;
+        }
+    }
+}
+
+struct StackTracerGuard {
+    StackTracerGuard() { TJS::TJSAddRefStackTracer(); }
+    ~StackTracerGuard() { TJS::TJSReleaseStackTracer(); }
+};
+
+} // namespace
+
+TEST_CASE("TJS debugger exposes locals, multi-frame stacks, break, and throw") {
+    StackTracerGuard tracer;
+    std::unique_ptr<tTJS, TJSReleaser> engine(new tTJS());
+    EventDebugCapture capture;
+    TJS::TJSSetHostDebugEventHook(CaptureHostDebugEvent, &capture);
+    try {
+        tTJSVariant result;
+        engine->ExecScript(TJS_W("function innerDebugFn(argVal) {\n"
+                                 "  var sum = argVal + 10;\n"
+                                 "  return sum;\n"
+                                 "}\n"
+                                 "function outerDebugFn(v) {\n"
+                                 "  return innerDebugFn(v);\n"
+                                 "}\n"
+                                 "debugger;\n"
+                                 "return outerDebugFn(7);\n"),
+                           &result, nullptr, TJS_W("agent-debug.tjs"));
+        CHECK(result.AsInteger() == 17);
+        CHECK_THROWS(engine->ExecScript(TJS_W("throw 'boom';\n"), nullptr,
+                                        nullptr, TJS_W("agent-throw.tjs")));
+    } catch(...) {
+        TJS::TJSClearHostDebugEventHook();
+        throw;
+    }
+    TJS::TJSClearHostDebugEventHook();
+
+    CHECK(capture.captured_locals);
+    CHECK(capture.saw_param);
+    CHECK(capture.param_value == 7);
+    CHECK(capture.saw_local);
+    CHECK(capture.local_value == 17);
+    CHECK(capture.max_frames >= 2);
+    CHECK(capture.saw_inner_frame);
+    CHECK(capture.saw_outer_frame);
+    CHECK(capture.saw_break);
+    CHECK(capture.saw_exception);
 }
 
 TEST_CASE("TJS missing dispatch is independent of compatibility mocks") {

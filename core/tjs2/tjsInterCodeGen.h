@@ -20,10 +20,7 @@
 #include "tjsError.h"
 #include "tjsObject.h"
 #include "tjs.tab.hpp"
-
-#ifdef _DEBUG
 #include "tjsDebug.h"
-#endif // _DEBUG
 
 namespace TJS {
     class tTJSScriptBlock;
@@ -456,10 +453,8 @@ namespace TJS {
         tjs_int ExecutingCount;
         bool DeferredFinalize;
 
-#ifdef _DEBUG
         ScopeKey DebuggerScopeKey; //!< for exec
         tTJSVariant *DebuggerRegisterArea; //!< for exec
-#endif // _DEBUG
 
     public:
         tTJSContextType GetContextType() const { return ContextType; }
@@ -477,14 +472,12 @@ namespace TJS {
         void EnterExecution();
         void LeaveExecution();
 
-#ifdef _DEBUG
         ttstr GetClassName() const;
         ttstr GetSelfClassName() const;
 
         const ScopeKey &GetDebuggerScopeKey() { return DebuggerScopeKey; }
         tTJSVariant *GetDebuggerRegisterArea() { return DebuggerRegisterArea; }
         tTJSVariant *GetDebuggerDataArea() { return DataArea; }
-#endif // _DEBUG
     private:
         void OutputWarning(const tjs_char *msg, tjs_int pos = -1);
 
@@ -869,10 +862,8 @@ namespace TJS {
             if(getter)
                 getter->AddRef();
             SuperClassGetter = superclass;
-#ifdef _DEBUG
             if(Parent)
                 Parent->AddRef();
-#endif // _DEBUG
         }
 
         tTJSInterCodeContext(tTJSScriptBlock *block, const tjs_char *name,
