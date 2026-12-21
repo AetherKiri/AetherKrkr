@@ -18,6 +18,7 @@
 #include "WindowImpl.h"
 #include "SysInitIntf.h"
 #include "DebugIntf.h"
+#include "Platform.h"
 
 #include "TVPScreen.h"
 
@@ -376,7 +377,9 @@ bool TVPSelectFile(iTJSDispatch2 *params) {
         issave = val.operator bool();
 
     // show dialog box
-    result = TVPShowFileSelector(title, filename, initialdir, issave);
+    if(!TVPTryHostFileSelector(title, filename, initialdir, issave, result)) {
+        result = TVPShowFileSelector(title, filename, initialdir, issave);
+    }
 
     if(!result.empty()) {
         // returns some informations

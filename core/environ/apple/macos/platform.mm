@@ -324,6 +324,9 @@ void TVPProcessInputEvents() { /* pass */ }
 int TVPShowSimpleInputBox(ttstr &text, const ttstr &caption,
                           const ttstr &prompt,
                           const std::vector<ttstr> &vecButtons) {
+    int hostResult = 0;
+    if(TVPTryHostInputBox(text, caption, prompt, vecButtons, hostResult))
+        return hostResult;
     if(TVPShouldAutoAcknowledgeMessageBox(caption, vecButtons.size())) return 0;
     if(![NSThread isMainThread]) {
         __block int result = -1;
@@ -388,6 +391,9 @@ tjs_int TVPGetSystemFreeMemory() {
 
 int TVPShowSimpleMessageBox(const ttstr &text, const ttstr &caption,
                             const std::vector<ttstr> &vecButtons) {
+    int hostResult = 0;
+    if(TVPTryHostMessageBox(text, caption, vecButtons, hostResult))
+        return hostResult;
     std::string utf8Text = text.AsStdString();
     std::string utf8Caption = caption.AsStdString();
     spdlog::error("TVPShowSimpleMessageBox: {} - {}", utf8Caption, utf8Text);

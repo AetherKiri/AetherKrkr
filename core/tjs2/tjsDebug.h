@@ -13,10 +13,13 @@
 
 #include "tjs.h"
 #include "tjsString.h"
+#include "tjsVariant.h"
+
+#include <string>
+#include <vector>
 
 namespace TJS {
 
-#ifdef _DEBUG
     struct ScopeKey {
         int ClassIndex; //!< クラス名インデックス
         int FuncIndex; //!< 関数名インデックス
@@ -62,7 +65,6 @@ namespace TJS {
             }
         }
     };
-#endif // _DEBUG
 
 //---------------------------------------------------------------------------
 // ObjectHashMap : hash map to track object construction/destruction
@@ -154,6 +156,44 @@ namespace TJS {
     static inline bool TJSStackTracerEnabled() {
         return nullptr != TJSStackTracer;
     }
+
+    struct TJSDebuggerVar {
+        std::u16string name;
+        tTJSVariant value;
+    };
+
+    struct TJSStackFrame {
+        tTJSInterCodeContext *ctx = nullptr;
+        std::u16string filename;
+        std::u16string funcname;
+        int line = -1;
+    };
+
+    extern void TJSDebuggerGetScopeKey(ScopeKey &scope,
+                                       const tjs_char *classname,
+                                       const tjs_char *funcname,
+                                       const tjs_char *filename,
+                                       int codeoffset);
+    extern void TJSDebuggerAddLocalVariable(const tjs_char *classname,
+                                            const tjs_char *funcname,
+                                            const tjs_char *filename,
+                                            int codeoffset,
+                                            const tjs_char *varname,
+                                            int regaddr);
+    extern void TJSDebuggerClearLocalVariable(const tjs_char *classname,
+                                              const tjs_char *funcname,
+                                              const tjs_char *filename,
+                                              int codeoffset);
+    extern void TJSDebuggerAddClassVariable(const tjs_char *classname,
+                                            const tjs_char *varname,
+                                            int regaddr);
+    extern void TJSDebuggerGetLocalVariables(const ScopeKey &key,
+                                             tTJSVariant *ra,
+                                             std::vector<TJSDebuggerVar> &out);
+    extern void TJSDebuggerGetClassVariables(const tjs_char *classname,
+                                             tTJSVariant *ra, tTJSVariant *da,
+                                             std::vector<TJSDebuggerVar> &out);
+    extern void TJSGetStackTraceFrames(std::vector<TJSStackFrame> &out);
     //---------------------------------------------------------------------------
 
 } // namespace TJS

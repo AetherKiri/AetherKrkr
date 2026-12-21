@@ -138,6 +138,9 @@ std::string TVPGetCurrentLanguage() {
 
 int TVPShowSimpleMessageBox(const ttstr &text, const ttstr &caption,
                             const std::vector<ttstr> &vecButtons) {
+    int hostResult = 0;
+    if(TVPTryHostMessageBox(text, caption, vecButtons, hostResult))
+        return hostResult;
     fprintf(stderr, "%s: %s\n", caption.AsStdString().c_str(),
             text.AsStdString().c_str());
     return vecButtons.size() == 2 ? 1 : 0;
@@ -193,6 +196,9 @@ static bool _TVPCreateFolders(const ttstr &folder) {
 int TVPShowSimpleInputBox(ttstr &text, const ttstr &caption,
                           const ttstr &prompt,
                           const std::vector<ttstr> &vecButtons) {
+    int hostResult = 0;
+    if(TVPTryHostInputBox(text, caption, prompt, vecButtons, hostResult))
+        return hostResult;
     // TODO
     spdlog::get("core")->warn("linux platform simple input box not implement");
     return 0;

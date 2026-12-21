@@ -407,11 +407,9 @@ namespace TJS // following is in the namespace
         SourcePosArrayCapa = 0;
         SourcePosArraySize = 0;
 
-#ifdef _DEBUG
         DebuggerRegisterArea = nullptr;
         if(Parent)
             Parent->AddRef();
-#endif // _DEBUG
 
         if(name) {
             Name = new tjs_char[TJS_strlen(name) + 1];
@@ -543,9 +541,7 @@ namespace TJS // following is in the namespace
         SourcePosArrayCapa = srcPosSize;
         SourcePosArraySize = srcPosSize;
 
-#ifdef _DEBUG
         DebuggerRegisterArea = nullptr;
-#endif // _DEBUG
 
         if(name) {
             Name = new tjs_char[TJS_strlen(name) + 1];
@@ -626,12 +622,10 @@ namespace TJS // following is in the namespace
         if(SourcePosArray)
             TJS_free(SourcePosArray), SourcePosArray = nullptr;
 
-#ifdef _DEBUG
         if(Parent) {
             Parent->Release();
             Parent = nullptr;
         }
-#endif // _DEBUG
         inherited::Finalize();
     }
 
@@ -757,7 +751,6 @@ namespace TJS // following is in the namespace
         return ret;
     }
 
-#ifdef _DEBUG
     //---------------------------------------------------------------------------
     ttstr tTJSInterCodeContext::GetClassName() const {
         ttstr ret;
@@ -806,7 +799,6 @@ namespace TJS // following is in the namespace
 
         return ret;
     }
-#endif // _DEBUG
 
     //---------------------------------------------------------------------------
     void tTJSInterCodeContext::OutputWarning(const tjs_char *msg, tjs_int pos) {
@@ -3136,6 +3128,11 @@ namespace TJS // following is in the namespace
             if(init != 0) {
                 // initial value is given
                 tjs_int n = Namespace.Find(name);
+                TJSDebuggerAddLocalVariable(
+                    GetClassName().c_str(), GetName(),
+                    Block ? Block->GetName() : nullptr,
+                    FunctionRegisterCodePoint, name,
+                    TJS_TO_VM_REG_ADDR(-n - VariableReserveCount - 1));
                 PutCode(VM_CP, LEX_POS);
                 PutCode(TJS_TO_VM_REG_ADDR(-n - VariableReserveCount - 1),
                         LEX_POS);
@@ -3144,6 +3141,11 @@ namespace TJS // following is in the namespace
             {
                 // first initialization
                 tjs_int n = Namespace.Find(name);
+                TJSDebuggerAddLocalVariable(
+                    GetClassName().c_str(), GetName(),
+                    Block ? Block->GetName() : nullptr,
+                    FunctionRegisterCodePoint, name,
+                    TJS_TO_VM_REG_ADDR(-n - VariableReserveCount - 1));
                 PutCode(VM_CL, LEX_POS);
                 PutCode(TJS_TO_VM_REG_ADDR(-n - VariableReserveCount - 1),
                         LEX_POS);
@@ -3151,6 +3153,8 @@ namespace TJS // following is in the namespace
         } else {
             // create member on this
             tjs_int dp = PutData(tTJSVariant(name));
+            TJSDebuggerAddClassVariable(GetSelfClassName().c_str(), name,
+                                        TJS_TO_VM_REG_ADDR(dp));
             PutCode(VM_SPDS, LEX_POS);
             PutCode(TJS_TO_VM_REG_ADDR(-1), LEX_POS);
             PutCode(TJS_TO_VM_REG_ADDR(dp), LEX_POS);
@@ -3988,6 +3992,11 @@ namespace TJS // following is in the namespace
         // init = initial expression
 
         Namespace.Add(varname);
+        TJSDebuggerAddLocalVariable(
+            GetClassName().c_str(), GetName(),
+            Block ? Block->GetName() : nullptr,
+            FunctionRegisterCodePoint, varname,
+            TJS_TO_VM_REG_ADDR(-3 - FuncDeclArgCount));
         //	AddLocalVariable(varname);
 
         if(node) {
@@ -4026,6 +4035,11 @@ namespace TJS // following is in the namespace
             // receive arguments in named array
             FuncDeclCollapseBase = FuncDeclArgCount;
             Namespace.Add(varname);
+            TJSDebuggerAddLocalVariable(
+                GetClassName().c_str(), GetName(),
+                Block ? Block->GetName() : nullptr,
+                FunctionRegisterCodePoint, varname,
+                TJS_TO_VM_REG_ADDR(-3 - FuncDeclCollapseBase));
         }
     }
 
@@ -4034,6 +4048,11 @@ namespace TJS // following is in the namespace
         // process the setter argument
 
         Namespace.Add(varname);
+        TJSDebuggerAddLocalVariable(
+            GetClassName().c_str(), GetName(),
+            Block ? Block->GetName() : nullptr,
+            FunctionRegisterCodePoint, varname,
+            TJS_TO_VM_REG_ADDR(-3));
         FuncDeclArgCount = 1;
     }
 

@@ -10,14 +10,18 @@
 //---------------------------------------------------------------------------
 #include "tjsCommHead.h"
 
-#include <deque>
 #include <algorithm>
+#include <cstdint>
+#include <cstdio>
 #include <ctime>
+#include <deque>
+#include <vector>
 #include "DebugIntf.h"
 #include "MsgIntf.h"
 #include "StorageIntf.h"
 #include "SysInitIntf.h"
 #include "SysInitImpl.h"
+#include "tjsUtils.h"
 
 #ifdef ENABLE_DEBUGGER
 #include "tjsDebug.h"
@@ -562,6 +566,228 @@ void TVPSetLogLocation(const ttstr &loc) {
 //---------------------------------------------------------------------------
 // tTJSNC_Debug
 //---------------------------------------------------------------------------
+namespace {
+
+    struct PPContext {
+        int remaining_depth = 2;
+        bool compact = false;
+        std::vector<iTJSDispatch2 *> stack;
+    };
+
+    ttstr PrettyIndent(int level) {
+        ttstr s;
+        for(int i = 0; i < level; ++i)
+            s += TJS_W("  ");
+        return s;
+    }
+
+    ttstr PrettyPrintImpl(const tTJSVariant &v, PPContext &ctx,
+                          int indentLevel);
+
+    struct PPDictCallback : public tTJSDispatch {
+        PPContext *ctx = nullptr;
+        int indentLevel = 0;
+        std::vector<std::pair<ttstr, ttstr>> *entries = nullptr;
+
+        tjs_error FuncCall(tjs_uint32 /*flag*/,
+                                           const tjs_char * /*membername*/,
+                                           tjs_uint32 * /*hint*/,
+                                           tTJSVariant *result,
+                                           tjs_int numparams,
+                                           tTJSVariant **param,
+                                           iTJSDispatch2 * /*objthis*/) override {
+            if(numparams < 3)
+                return TJS_E_BADPARAMCOUNT;
+            const auto flags = static_cast<tjs_uint32>(
+                static_cast<tjs_int>(*param[1]));
+            if(flags & TJS_HIDDENMEMBER) {
+                if(result)
+                    *result = static_cast<tjs_int>(1);
+                return TJS_S_OK;
+            }
+            ttstr key = ttstr(TJS_W("\"")) + ttstr(*param[0]).EscapeC() +
+                        TJS_W("\"");
+            ttstr val = PrettyPrintImpl(*param[2], *ctx, indentLevel);
+            entries->emplace_back(std::move(key), std::move(val));
+            if(result)
+                *result = static_cast<tjs_int>(1);
+            return TJS_S_OK;
+        }
+    };
+
+    bool IsInstanceOfName(iTJSDispatch2 *dsp, const tjs_char *name) {
+        return dsp && dsp->IsInstanceOf(0, nullptr, nullptr, name, dsp) ==
+                          TJS_S_TRUE;
+    }
+
+    ttstr PrettyPrintArray(iTJSDispatch2 *dsp, PPContext &ctx,
+                           int indentLevel) {
+        tTJSVariant countVar;
+        if(TJS_FAILED(dsp->PropGet(0, TJS_W("count"), nullptr, &countVar,
+                                   dsp))) {
+            return TJS_W("(Array)");
+        }
+        const auto count = static_cast<tjs_int>(countVar.AsInteger());
+        if(count <= 0)
+            return TJS_W("[]");
+        if(ctx.remaining_depth <= 0)
+            return TJS_W("[...]");
+
+        --ctx.remaining_depth;
+        std::vector<ttstr> elems;
+        elems.reserve(static_cast<size_t>(count));
+        for(tjs_int i = 0; i < count; ++i) {
+            tTJSVariant val;
+            if(TJS_FAILED(dsp->PropGetByNum(0, i, &val, dsp))) {
+                elems.emplace_back(TJS_W("(?)"));
+                continue;
+            }
+            elems.push_back(PrettyPrintImpl(val, ctx, indentLevel + 1));
+        }
+        ++ctx.remaining_depth;
+
+        ttstr out;
+        if(ctx.compact) {
+            out = TJS_W("[");
+            for(size_t i = 0; i < elems.size(); ++i) {
+                if(i)
+                    out += TJS_W(", ");
+                out += elems[i];
+            }
+            out += TJS_W("]");
+        } else {
+            const ttstr inner = PrettyIndent(indentLevel + 1);
+            const ttstr outer = PrettyIndent(indentLevel);
+            out = TJS_W("[\n");
+            for(size_t i = 0; i < elems.size(); ++i) {
+                out += inner;
+                out += elems[i];
+                if(i + 1 < elems.size())
+                    out += TJS_W(",");
+                out += TJS_W("\n");
+            }
+            out += outer;
+            out += TJS_W("]");
+        }
+        return out;
+    }
+
+    ttstr PrettyPrintDict(iTJSDispatch2 *dsp, PPContext &ctx, int indentLevel) {
+        if(ctx.remaining_depth <= 0)
+            return TJS_W("%[...]");
+
+        std::vector<std::pair<ttstr, ttstr>> entries;
+        --ctx.remaining_depth;
+
+        PPDictCallback cb;
+        cb.ctx = &ctx;
+        cb.indentLevel = indentLevel + 1;
+        cb.entries = &entries;
+        tTJSVariantClosure clo(&cb, nullptr);
+        dsp->EnumMembers(TJS_IGNOREPROP, &clo, dsp);
+
+        ++ctx.remaining_depth;
+
+        if(entries.empty())
+            return TJS_W("%[]");
+
+        ttstr out;
+        if(ctx.compact) {
+            out = TJS_W("%[");
+            for(size_t i = 0; i < entries.size(); ++i) {
+                if(i)
+                    out += TJS_W(", ");
+                out += entries[i].first;
+                out += TJS_W(" => ");
+                out += entries[i].second;
+            }
+            out += TJS_W("]");
+        } else {
+            const ttstr inner = PrettyIndent(indentLevel + 1);
+            const ttstr outer = PrettyIndent(indentLevel);
+            out = TJS_W("%[\n");
+            for(size_t i = 0; i < entries.size(); ++i) {
+                out += inner;
+                out += entries[i].first;
+                out += TJS_W(" => ");
+                out += entries[i].second;
+                if(i + 1 < entries.size())
+                    out += TJS_W(",");
+                out += TJS_W("\n");
+            }
+            out += outer;
+            out += TJS_W("]");
+        }
+        return out;
+    }
+
+    ttstr PrettyPrintObject(const tTJSVariant &v, PPContext &ctx,
+                            int indentLevel) {
+        tTJSVariantClosure clo = v.AsObjectClosureNoAddRef();
+        iTJSDispatch2 *dsp = clo.SelectObjectNoAddRef();
+        if(!dsp)
+            return TJS_W("(null)");
+
+        for(iTJSDispatch2 *p : ctx.stack) {
+            if(p == dsp)
+                return TJS_W("(recursion)");
+        }
+
+        if(IsInstanceOfName(dsp, TJS_W("Array"))) {
+            ctx.stack.push_back(dsp);
+            ttstr s = PrettyPrintArray(dsp, ctx, indentLevel);
+            ctx.stack.pop_back();
+            return s;
+        }
+
+        if(IsInstanceOfName(dsp, TJS_W("Dictionary"))) {
+            ctx.stack.push_back(dsp);
+            ttstr s = PrettyPrintDict(dsp, ctx, indentLevel);
+            ctx.stack.pop_back();
+            return s;
+        }
+
+        if(IsInstanceOfName(dsp, TJS_W("Function")))
+            return TJS_W("(function)");
+
+        if(IsInstanceOfName(dsp, TJS_W("Class")))
+            return TJS_W("(class)");
+
+        if(IsInstanceOfName(dsp, TJS_W("Property")))
+            return TJS_W("(property)");
+
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "(object: 0x%llx)",
+                      static_cast<unsigned long long>(
+                          reinterpret_cast<uintptr_t>(dsp)));
+        return ttstr(buf);
+    }
+
+    ttstr PrettyPrintImpl(const tTJSVariant &v, PPContext &ctx,
+                          int indentLevel) {
+        switch(v.Type()) {
+            case tvtVoid:
+                return TJS_W("(void)");
+            case tvtObject:
+                return PrettyPrintObject(v, ctx, indentLevel);
+            case tvtString:
+            case tvtInteger:
+            case tvtReal:
+            case tvtOctet:
+            default:
+                return TJSVariantToExpressionString(v);
+        }
+    }
+
+} // namespace
+
+ttstr TVPPrettyPrint(const tTJSVariant &variant, int depth, bool compact) {
+    PPContext ctx;
+    ctx.remaining_depth = depth;
+    ctx.compact = compact;
+    return PrettyPrintImpl(variant, ctx, 0);
+}
+
 tjs_uint32 tTJSNC_Debug::ClassID = -1;
 
 tTJSNC_Debug::tTJSNC_Debug() : tTJSNativeClass(TJS_W("Debug")) {
@@ -682,6 +908,24 @@ tTJSNC_Debug::tTJSNC_Debug() : tTJSNativeClass(TJS_W("Debug")) {
         return TJS_S_OK;
     }
     TJS_END_NATIVE_STATIC_METHOD_DECL(/*func. name*/ getLastLog)
+    //---------------------------------------------------------------------------
+    TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/ prettyPrint) {
+        if(numparams < 1)
+            return TJS_E_BADPARAMCOUNT;
+
+        int depth = 2;
+        bool compact = false;
+        if(numparams >= 2)
+            depth = static_cast<int>(param[1]->AsInteger());
+        if(numparams >= 3)
+            compact = param[2]->operator bool();
+
+        if(result)
+            *result = TVPPrettyPrint(*param[0], depth, compact);
+
+        return TJS_S_OK;
+    }
+    TJS_END_NATIVE_STATIC_METHOD_DECL(/*func. name*/ prettyPrint)
     //---------------------------------------------------------------------------
 
     //-- properies
