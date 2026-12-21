@@ -1487,7 +1487,7 @@ namespace TJS {
     }
 
     //---------------------------------------------------------------------------
-    inline tTJSVariant *tTJSVariantArrayStack::Allocate(tjs_int num) {
+    tTJSVariant *tTJSVariantArrayStack::Allocate(tjs_int num) {
         //		tTJSCSH csh(CS);
 
         if(!OperationDisabledCount && num < TJS_VA_ONE_ALLOC_MAX) {
@@ -1503,7 +1503,7 @@ namespace TJS {
     }
 
     //---------------------------------------------------------------------------
-    inline void tTJSVariantArrayStack::Deallocate(tjs_int num,
+    void tTJSVariantArrayStack::Deallocate(tjs_int num,
                                                   tTJSVariant *ptr) {
         //		tTJSCSH csh(CS);
 
