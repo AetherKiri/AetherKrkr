@@ -31,6 +31,7 @@
 #include "UtilStreams.h"
 #include "impl/ArchiveAutoPathOrder.h"
 #include "impl/GpuCompatScript.h"
+#include "impl/StorageImpl.h"
 #include "spdlog/spdlog.h"
 
 #define TVP_DEFAULT_ARCHIVE_CACHE_NUM 128
@@ -1441,6 +1442,9 @@ extern ttstr TVPChopStorageExt(const ttstr &name) {
 // at that scale; the larger bucket array adds only a few MiB.
 #define TVP_AUTO_PATH_HASH_SIZE 65536
 std::vector<ttstr> TVPAutoPathList;
+// Preserve the game's registration order independently of Aether's sibling
+// archive discovery and post-startup patch priority adjustments.
+static std::vector<ttstr> TVPRegisteredAutoPaths;
 tTJSHashCache<ttstr, ttstr> TVPAutoPathCache(TVP_DEFAULT_AUTOPATH_CACHE_NUM);
 tTJSHashTable<ttstr, ttstr, tTJSHashFunc<ttstr>, TVP_AUTO_PATH_HASH_SIZE>
     TVPAutoPathTable;
@@ -1541,6 +1545,23 @@ static ttstr TVPFindExactArchiveAutoPath(const ttstr &normalized) {
     return {};
 }
 
+// Root patches use System.exePath + "<script>.tjs" to detect loose scripts.
+// Only explicitly registered paths may supply a missing script by basename.
+static ttstr TVPFindRegisteredScript(const ttstr &storageName) {
+    for(auto it = TVPRegisteredAutoPaths.rbegin();
+        it != TVPRegisteredAutoPaths.rend(); ++it) {
+        const ttstr candidate = *it + storageName;
+        try {
+            if(TVPIsRealStorageNoSearchNoNormalize(candidate))
+                return candidate;
+        } catch(const TJS::eTJS &) {
+            // An optional archive can be absent, as in TVPRebuildAutoPathTable.
+            continue;
+        }
+    }
+    return {};
+}
+
 // Older KAG save screens stored their continue/quick-save/slot screenshots as
 // BMPs, while newer scripts may probe the same basename with a JPG suffix.
 // Keep this compatibility rule at storage resolution so an existence probe
@@ -1626,7 +1647,7 @@ ttstr TVPFindLegacySaveThumbnail(const ttstr &name) {
 }
 
 //---------------------------------------------------------------------------
-void TVPAddAutoPath(const ttstr &name) {
+static void TVPRegisterAutoPath(const ttstr &name, bool autoMounted) {
     tTJSCriticalSectionHolder cs_holder(TVPCreateStreamCS);
 
     ttstr fixedName = FixMissingPathDelimiter(name);
@@ -1658,6 +1679,10 @@ void TVPAddAutoPath(const ttstr &name) {
     TVPAutoPathList.insert(TVPAutoPathList.end(), archivedPeers.begin(),
                            archivedPeers.end());
     TVPAutoPathList.push_back(normalized);
+    if(!autoMounted &&
+       std::find(TVPRegisteredAutoPaths.begin(), TVPRegisteredAutoPaths.end(),
+                 normalized) == TVPRegisteredAutoPaths.end())
+        TVPRegisteredAutoPaths.push_back(normalized);
 
     if(TVPStorageTraceEnabled() && TVPStorageTraceName(normalized)) {
         spdlog::info(
@@ -1670,6 +1695,14 @@ void TVPAddAutoPath(const ttstr &name) {
 }
 
 //---------------------------------------------------------------------------
+void TVPAddAutoPath(const ttstr &name) {
+    TVPRegisterAutoPath(name, false);
+}
+
+void TVPAddAutoMountedPath(const ttstr &name) {
+    TVPRegisterAutoPath(name, true);
+}
+
 void TVPRemoveAutoPath(const ttstr &name) {
     tTJSCriticalSectionHolder cs_holder(TVPCreateStreamCS);
 
@@ -1680,6 +1713,10 @@ void TVPRemoveAutoPath(const ttstr &name) {
         std::find(TVPAutoPathList.begin(), TVPAutoPathList.end(), normalized);
     if(i != TVPAutoPathList.end())
         TVPAutoPathList.erase(i);
+    auto registered = std::find(TVPRegisteredAutoPaths.begin(),
+                                TVPRegisteredAutoPaths.end(), normalized);
+    if(registered != TVPRegisteredAutoPaths.end())
+        TVPRegisteredAutoPaths.erase(registered);
 
     TVPClearAutoPathCache();
 }
@@ -1982,19 +2019,26 @@ ttstr TVPGetPlacedPath(const ttstr &name) {
 
     ttstr storagename = TVPExtractStorageName(normalized);
 
-    TVPRebuildAutoPathTable(); // ensure auto path table
-    ttstr *result = TVPAutoPathTable.Find(storagename);
-    if(result) {
-        // found in table
-        ttstr found = *result + storagename;
-        TVPAutoPathCache.Add(name, found);
+    ttstr foundPath;
+    if(name.StartsWith(TJS_W("file://")) &&
+       TVPExtractStorageExt(storagename) == TJS_W(".tjs") &&
+       TVPExtractStoragePath(normalized) == TVPGetAppPath()) {
+        foundPath = TVPFindRegisteredScript(storagename);
+    } else {
+        TVPRebuildAutoPathTable();
+        if(const ttstr *result = TVPAutoPathTable.Find(storagename))
+            foundPath = *result + storagename;
+    }
+    if(!foundPath.IsEmpty()) {
+        TVPAutoPathCache.Add(name, foundPath);
         if(TVPStorageTraceEnabled() && TVPStorageTraceName(name)) {
             spdlog::info(
                 "StorageTrace table-hit request={} short={} base={} found={}",
                 name.AsStdString(), storagename.AsStdString(),
-                result->AsStdString(), found.AsStdString());
+                TVPExtractStoragePath(foundPath).AsStdString(),
+                foundPath.AsStdString());
         }
-        return found;
+        return foundPath;
     }
 
     // Older E-mote scene scripts can route through AffineSourceMotion even
@@ -2321,6 +2365,7 @@ void TVPClearStorageCaches() {
 void TVPResetAutoPathsForGameSession() {
     tTJSCriticalSectionHolder cs_holder(TVPCreateStreamCS);
     TVPAutoPathList.clear();
+    TVPRegisteredAutoPaths.clear();
     TVPClearXP3SegmentCache();
     TVPClearAutoPathCache();
 }

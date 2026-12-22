@@ -17,6 +17,9 @@
 // Embedding hosts keep transient extracted resources in the selected game's cache.
 void TVPSetTemporaryDirectory(const ttstr &path);
 
+// Paths discovered by the host are distinct from Storages.addAutoPath calls.
+void TVPAddAutoMountedPath(const ttstr &path);
+
 #ifndef S_IFMT
 #define S_IFDIR 0x4000 // Directory
 #define S_IFREG 0x8000 // Regular
