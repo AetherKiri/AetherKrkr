@@ -346,6 +346,8 @@ namespace motion {
         _type4ControllerAnimators.erase(label);
         _type5ControllerAnimators.erase(label);
         _type6ControllerAnimators.erase(label);
+        if(_runtime)
+            _runtime->speechEnvelopes.erase(label);
         _type7ControllerAnimators.erase(label);
         _type8ControllerAnimators.erase(label);
     }
@@ -354,6 +356,8 @@ namespace motion {
         _type4ControllerAnimators.clear();
         _type5ControllerAnimators.clear();
         _type6ControllerAnimators.clear();
+        if(_runtime)
+            _runtime->speechEnvelopes.clear();
         _type7ControllerAnimators.clear();
         _type8ControllerAnimators.clear();
     }
@@ -1841,6 +1845,7 @@ namespace motion {
             return;
         }
 
+        _runtime->speechEnvelopes.clear();
         tTJSVariant value;
         if(restoreMotion && getObjectProperty(data, TJS_W("chara"), value) &&
            value.Type() != tvtVoid) {

@@ -2717,6 +2717,59 @@ namespace internal {
             return state;
         }
 
+        // Some eye clips hold a nearly open lid until the very last frame,
+        // then swap to a different closed-eye cel. Only bridge that cut
+        // during automatic blinking. Scripted squints can sit anywhere in
+        // the interval, so measure the overlay relative to the current pose.
+        inline bool applySteppedBlink(
+            const std::shared_ptr<const PSB::PSBDictionary> &layer,
+            const detail::MotionClip &clip,
+            const detail::MotionParameterInfo &parameter,
+            const std::pair<double, double> &range, double pose, double value,
+            const std::string &source, std::vector<float> &points) {
+            const auto [begin, end] = range;
+            if(points.size() != 32 || source.compare(0, 4, "src/") != 0 ||
+               pose < std::min(begin, end) || pose > std::max(begin, end) ||
+               std::abs(end - pose) < 1e-6)
+                return false;
+            const double amount = (value - pose) / (end - pose);
+            if(!(amount > 0.0 && amount < 1.0))
+                return false;
+
+            const double first =
+                detail::parameterizedClipTime(clip, parameter, begin);
+            const double last =
+                detail::parameterizedClipTime(clip, parameter, end);
+            const auto closed = evaluateLayerContent(layer, last, 0);
+            if(!closed.visible || closed.src == source ||
+               closed.src.compare(0, 4, "src/") != 0 ||
+               evaluateLayerContent(layer, first, 0).src != source)
+                return false;
+            const auto hold = evaluateLayerContent(
+                layer, std::nextafter(last, first), 0);
+            if(hold.frameType != 2 || hold.src != source ||
+               (!hold.meshControlPoints.empty() &&
+                hold.meshControlPoints.size() != points.size()))
+                return false;
+
+            // Preserve authored closing meshes. The fallback folds only the
+            // lid and its eye-white stencil, leaving the iris at full size.
+            const auto &identity = identityMeshControlPoints();
+            for(size_t i = 1; i < points.size(); i += 2) {
+                if(std::abs(points[i] - identity[i]) > 0.2f ||
+                   (!hold.meshControlPoints.empty() &&
+                    std::abs(hold.meshControlPoints[i] - identity[i]) > 0.2f))
+                    return false;
+            }
+            for(size_t i = 1; i < points.size(); i += 2) {
+                const size_t column = (i / 2) % 4;
+                const float lid = column == 0 || column == 3 ? 0.64f : 0.80f;
+                // Retain lash thickness up to the authored closed cel.
+                points[i] += (lid - points[i]) * static_cast<float>(0.88 * amount);
+            }
+            return true;
+        }
+
 
         // -----------------------------------------------------------------
         // Layer-API based rendering (no OpenCV dependency, used in web build)

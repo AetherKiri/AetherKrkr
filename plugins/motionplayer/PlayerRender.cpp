@@ -14022,6 +14022,19 @@ namespace motion {
             _layersDirty = false;
             _emoteDirty = true;
         } else {
+            auto &speech = _runtime->speechEnvelopes;
+            for(auto it = speech.begin(); it != speech.end();) {
+                const auto value = _evalResultValues.find(it->first);
+                if(value == _evalResultValues.end() || actualDelta <= 0.0) {
+                    it = speech.erase(it);
+                    continue;
+                }
+                value->second = it->second.advance(value->second, actualDelta);
+                if(it->second.elapsed >= detail::SpeechEnvelope::idleFrames)
+                    it = speech.erase(it);
+                else
+                    ++it;
+            }
             stepEmotePhysicsLike_0x678B28(actualDelta);
         }
 

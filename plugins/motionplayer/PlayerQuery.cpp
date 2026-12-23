@@ -902,6 +902,16 @@ namespace motion {
                         queueControllerLikeBinary(state, std::trunc(value),
                                                   0.0, 1.0);
                     } else {
+                        if(bindingIt->second.role == "talkLabel" &&
+                           transition <= 0.0 && !_nativeBackend) {
+                            auto [it, inserted] =
+                                _runtime->speechEnvelopes.try_emplace(key);
+                            if(inserted)
+                                it->second.displayed = value;
+                            it->second.pending = true;
+                        } else {
+                            _runtime->speechEnvelopes.erase(key);
+                        }
                         queueControllerLikeBinary(state, value, transition,
                                                   easeWeight);
                     }

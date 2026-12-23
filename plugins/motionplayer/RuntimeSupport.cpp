@@ -630,6 +630,13 @@ namespace motion::detail {
                                                 listKey, role.c_str());
                         if(type == 4 || type == 5)
                             collectExpressionGraph(dic, *label, snapshot);
+                        if(type == 4 &&
+                           dictionaryBool(dic, {"blinkEnabled"}).value_or(false)) {
+                            const auto begin = dictionaryNumber(dic, {"beginFrame"});
+                            const auto end = dictionaryNumber(dic, {"endFrame"});
+                            if(begin && end && *begin != *end)
+                                snapshot.blinkRanges[*label] = {*begin, *end};
+                        }
                     }
                 }
                 ++index;

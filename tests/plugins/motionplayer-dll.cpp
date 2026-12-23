@@ -42,6 +42,7 @@
 #include "tjsObject.h"
 
 extern tTJS *TVPScriptEngine;
+tjs_error getSample(tTJSVariant *, tjs_int, tTJSVariant **, iTJSDispatch2 *);
 extern "C" void TVPRegisterMotionPlayerPluginAnchor();
 
 namespace motion::detail {
@@ -85,6 +86,10 @@ namespace motion {
 
         static bool renderLayer(Player &player, iTJSDispatch2 *target) {
             return player.renderToLayer(target);
+        }
+
+        static double evaluatedValue(const Player &player, const std::string &name) {
+            return player._evalResultValues.at(name);
         }
 
         static double evaluatedTime(const Player &player) {
@@ -1915,6 +1920,124 @@ TEST_CASE("emote restores only requested controls and repairs old demo batches",
         restore();
         CHECK(variantCount(player.getPlayingTimelineInfoList()) == 36);
     }
+}
+
+TEST_CASE("E-mote interpolates only an automatic blink ending in a held cel",
+          "[motion][emote]") {
+    const auto makeEye = [](int lastOpenType, const std::string &lastOpen) {
+        auto layer = std::make_shared<PSB::PSBDictionary>();
+        auto frames = std::make_shared<PSB::PSBList>(3);
+        const auto add = [&](int time, int type, const std::string &source) {
+            auto frame = std::make_shared<PSB::PSBDictionary>();
+            frame->emplace("time", std::make_shared<PSB::PSBNumber>(time));
+            frame->emplace("type", std::make_shared<PSB::PSBNumber>(type));
+            auto content = std::make_shared<PSB::PSBDictionary>();
+            content->emplace("src", std::make_shared<PSB::PSBString>(source));
+            frame->emplace("content", content);
+            frames->push_back(frame);
+        };
+        add(0, 3, "src/open");
+        add(3, lastOpenType, lastOpen);
+        add(5, 2, "src/closed");
+        layer->emplace("frameList", frames);
+        return layer;
+    };
+    motion::detail::MotionClip clip;
+    clip.totalFrames = 6;
+    motion::detail::MotionParameterInfo eye{"eye", false, 0, 5, 5};
+    const auto &neutral = motion::internal::identityMeshControlPoints();
+    std::vector<float> mesh;
+    const auto apply = [&](const auto &layer, double pose, double value) {
+        mesh.assign(neutral.begin(), neutral.end());
+        return motion::internal::applySteppedBlink(
+            layer, clip, eye, {0, 5}, pose, value, "src/open", mesh);
+    };
+    const auto held = makeEye(2, "src/open");
+    CHECK_FALSE(apply(held, 4, 4));
+    CHECK_FALSE(apply(held, 0, 5));
+    CHECK_FALSE(apply(held, -1, 2));
+    REQUIRE(apply(held, 0, 2.5));
+    const auto mid = mesh;
+    CHECK(mid[1] > 0);
+    CHECK(mid[1] < mid[25]);
+    CHECK(mid[25] < 1);
+    REQUIRE(apply(held, 4, 4.5));
+    CHECK(mesh == mid);
+    REQUIRE(apply(held, 0, 4));
+    CHECK(mesh[1] > mid[1]);
+    for(size_t i = 0; i < mesh.size(); i += 2)
+        CHECK(mesh[i] == neutral[i]);
+    CHECK_FALSE(apply(makeEye(3, "src/open"), 0, 2));
+    CHECK_FALSE(apply(makeEye(2, "src/half"), 0, 2));
+}
+
+TEST_CASE("E-mote filters streamed speech in motion time without changing script values",
+          "[motion][emote]") {
+    ensurePluginRuntime();
+    const int fps = GENERATE(30, 60, 120);
+    const double frames = 60.0 / fps;
+    auto snapshot = std::make_shared<motion::detail::MotionSnapshot>();
+    snapshot->path = "unit/voice.psb";
+    snapshot->controllerBindings["shape"] = {6, 0, "mouthControl", "label"};
+    snapshot->controllerBindings["level"] = {6, 0, "mouthControl", "talkLabel"};
+    motion::EmotePlayer player(motion::ResourceManager{});
+    auto &core = player.getPlayer();
+    core.loadFromSnapshot(snapshot);
+    const auto sample = [&](double level) {
+        player.setVariable(TJS_W("level"), level);
+        core.frameProgress(frames);
+        CHECK(player.getVariable(TJS_W("level")) == Catch::Approx(level));
+        return motion::PlayerTestAccess::evaluatedValue(core, "level");
+    };
+    player.setVariable(TJS_W("shape"), 30.0);
+    CHECK(sample(0) == 0);
+    double aperture = 0;
+    for(int i = 0; i < fps / 10; ++i)
+        aperture = sample(5.0);
+    CHECK(aperture == Catch::Approx(5.0 * (1.0 - std::exp(-0.1 / 0.04))));
+    const double dip = sample(0.05);
+    CHECK(dip > 1.0);
+    CHECK(dip == Catch::Approx(0.05 + (aperture - 0.05) *
+                              std::exp(-1.0 / (fps * 0.1))));
+    CHECK(sample(0.0) == 0.0);
+    CHECK(player.getVariable(TJS_W("shape")) == 30);
+    const auto saved = player.serialize();
+    CHECK(sample(5.0) > 0.0);
+    player.unserialize(saved);
+    core.frameProgress(frames);
+    CHECK(motion::PlayerTestAccess::evaluatedValue(core, "level") == 0.0);
+    player.setVariable(TJS_W("level"), 4.0, 6.0);
+    core.frameProgress(6.0);
+    CHECK(motion::PlayerTestAccess::evaluatedValue(core, "level") ==
+          Catch::Approx(4.0));
+}
+
+TEST_CASE("getSample ignores missing and unwritten voice samples", "[audio]") {
+    ensurePluginRuntime();
+    struct Voice : tTJSDispatch {
+        int available = 0;
+        tjs_error FuncCall(tjs_uint32, const tjs_char *, tjs_uint32 *,
+                           tTJSVariant *result, tjs_int count,
+                           tTJSVariant **params, iTJSDispatch2 *) override {
+            if(!result || count != 3)
+                return TJS_E_BADPARAMCOUNT;
+            auto *data = reinterpret_cast<tjs_int16 *>(params[0]->AsInteger());
+            std::fill_n(data, params[1]->AsInteger(), 30000);
+            data[0] = -100;
+            data[1] = 0;
+            data[2] = 800;
+            *result = available;
+            return TJS_S_OK;
+        }
+    } voice;
+    tTJSVariant n(GENERATE(25, 250));
+    tTJSVariant *args[] = {&n};
+    tTJSVariant value;
+    REQUIRE(getSample(&value, 1, args, &voice) == TJS_S_OK);
+    CHECK(value.AsInteger() == 0);
+    voice.available = 3;
+    REQUIRE(getSample(&value, 1, args, &voice) == TJS_S_OK);
+    CHECK(value.AsInteger() == 400);
 }
 
 TEST_CASE("emote keeps the mouth pose separate from timed speech and breathing",
