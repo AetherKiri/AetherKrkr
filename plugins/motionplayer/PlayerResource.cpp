@@ -19,6 +19,7 @@ namespace motion {
             if(it->first == key || it->second->path == key) {
                 if(_runtime->activeMotion == it->second) {
                     _runtime->activeMotion.reset();
+                    clearVariableKeys();
                     _runtime->clearMotionBitmapCaches();
                     _runtime->timelines.clear();
                     _runtime->playingTimelineLabels.clear();
@@ -62,7 +63,7 @@ namespace motion {
         _runtime->drawAffineMatrix = { 1.0, 0.0, 0.0, 1.0, 0.0, 0.0 };
         _allplaying = false;
         disableAutoProgress();
-        _variableKeys.Clear();
+        clearVariableKeys();
         _variableValues.clear();
         _variableAnimators.clear();
         clearControllerAnimatorStateLike_0x671228();

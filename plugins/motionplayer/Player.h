@@ -557,6 +557,10 @@ namespace motion {
         int cyclicMotionDepth() const;
         Player *findLayerNodeForQuery(const std::string &key,
                                       int &nodeIndex);
+        void clearVariableKeys() {
+            _variableKeys.Clear();
+            _disabledVariableInputs.clear();
+        }
         void syncVariableKeysFromActiveMotion();
         void syncSelectorControlsLike_0x670D1C();
         const detail::TimelineState *primaryTimelineStateLike_0x66F80C() const;
@@ -683,7 +687,9 @@ namespace motion {
         int _processedMeshVerticesNum = 0;
         bool _queuing = false;
         bool _directEdit = false;
-        bool _selectorEnabled = false;
+        // libgame.so initializes the selector flag at player+1160 to one.
+        bool _selectorEnabled = true;
+        std::unordered_set<std::string> _disabledVariableInputs;
         tTJSVariant _variableKeys;
         bool _allplaying = false;
         bool _syncWaiting = false;

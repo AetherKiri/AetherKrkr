@@ -363,7 +363,7 @@ namespace motion {
             return;
         }
         _selectorEnabled = v;
-        syncSelectorControlsLike_0x670D1C();
+        syncVariableKeysFromActiveMotion();
     }
 
     tjs_int Player::getColorWeight() const {
@@ -963,7 +963,7 @@ namespace motion {
         _runtime->yuzuPresentationTranslateX = 0.0f;
         _runtime->yuzuPresentationTranslateY = 0.0f;
         _runtime->drawAffineMatrix = { 1.0, 0.0, 0.0, 1.0, 0.0, 0.0 };
-        _variableKeys.Clear();
+        clearVariableKeys();
         _variableValues.clear();
         _variableAnimators.clear();
         clearControllerAnimatorStateLike_0x671228();
@@ -1095,7 +1095,7 @@ namespace motion {
         _runtime->yuzuPresentationTranslateX = 0.0f;
         _runtime->yuzuPresentationTranslateY = 0.0f;
         _runtime->drawAffineMatrix = { 1.0, 0.0, 0.0, 1.0, 0.0, 0.0 };
-        _variableKeys.Clear();
+        clearVariableKeys();
         _variableValues.clear();
         _variableAnimators.clear();
         clearControllerAnimatorStateLike_0x671228();
@@ -1165,7 +1165,7 @@ namespace motion {
         self->_runtime->yuzuPresentationTranslateX = 0.0f;
         self->_runtime->yuzuPresentationTranslateY = 0.0f;
         self->_runtime->drawAffineMatrix = { 1.0, 0.0, 0.0, 1.0, 0.0, 0.0 };
-        self->_variableKeys.Clear();
+        self->clearVariableKeys();
         self->_variableValues.clear();
         self->ensureMotionLoaded();
 
@@ -1232,19 +1232,42 @@ namespace motion {
     }
 
     void Player::syncVariableKeysFromActiveMotion() {
+        _disabledVariableInputs.clear();
         if(!_runtime->activeMotion) {
             _variableKeys = detail::makeArray({});
             return;
         }
 
-        _variableKeys = detail::makeArray(
-            detail::stringsToVariants(_runtime->activeMotion->variableLabels));
+        // sub_66ACDC binds each selector option to its transition controller
+        // and disables direct writes to that controller. sub_66E0FC exposes
+        // either the selector or its individual options to scripts.
+        const auto &model = *_runtime->activeMotion;
+        for(const auto &[label, selector] : model.selectorControls) {
+            if(_selectorEnabled) {
+                for(const auto &option : selector.options)
+                    _disabledVariableInputs.insert(option.label);
+            } else {
+                _disabledVariableInputs.insert(label);
+            }
+        }
+        std::vector<tTJSVariant> keys;
+        keys.reserve(model.variableLabels.size());
+        for(const auto &label : model.variableLabels) {
+            if(!_disabledVariableInputs.count(label))
+                keys.emplace_back(detail::widen(label));
+        }
+        _variableKeys = detail::makeArray(keys);
         syncSelectorControlsLike_0x670D1C();
     }
 
     void Player::syncSelectorControlsLike_0x670D1C() {
         const auto *activeMotion = _runtime->activeMotion.get();
-        if(!activeMotion) {
+        if(!activeMotion)
+            return;
+        // Parts of the same model inherit the already evaluated fades.
+        // Do not create another set of option animators for each part.
+        if(_motionParentPlayer &&
+           _motionParentPlayer->_runtime->activeMotion.get() == activeMotion) {
             return;
         }
 
@@ -1582,7 +1605,8 @@ namespace motion {
         };
 
         const auto serializeAnimatorBucket =
-            [&serializeAnimator](const auto &bucket) {
+            [&serializeAnimator](const auto &bucket,
+                                 std::vector<tTJSVariant> result = {}) {
                 std::vector<std::string> labels;
                 labels.reserve(bucket.size());
                 for(const auto &[label, state] : bucket) {
@@ -1590,8 +1614,7 @@ namespace motion {
                 }
                 std::sort(labels.begin(), labels.end());
 
-                std::vector<tTJSVariant> result;
-                result.reserve(labels.size());
+                result.reserve(result.size() + labels.size());
                 for(const auto &label : labels) {
                     const auto &state = bucket.at(label);
                     result.push_back(detail::makeDictionary({
@@ -1759,6 +1782,21 @@ namespace motion {
               }) },
         });
 
+        // libgame.so sub_665950 reads the selected index from "s". Keep it
+        // ahead of the per-option curves so restoring an in-flight fade can
+        // resume at its saved phase after initializing the selection.
+        std::vector<tTJSVariant> selections;
+        if(_selectorEnabled && _runtime->activeMotion) {
+            for(const auto &[label, _] : _runtime->activeMotion->selectorControls) {
+                const auto it = _variableValues.find(label);
+                if(it != _variableValues.end()) {
+                    selections.push_back(detail::makeDictionary({
+                        { "label", detail::widen(label) },
+                        { "value", it->second },
+                    }));
+                }
+            }
+        }
         const auto legacyTimelines = getPlayingTimelineInfoList();
 
         return detail::makeDictionary({
@@ -1768,7 +1806,8 @@ namespace motion {
             { "eyebrow", serializeAnimatorBucket(_type5ControllerAnimators) },
             { "m", serializeAnimatorBucket(_type6ControllerAnimators) },
             { "transition", serializeAnimatorBucket(_type7ControllerAnimators) },
-            { "s", serializeAnimatorBucket(_type8ControllerAnimators) },
+            { "s", serializeAnimatorBucket(_type8ControllerAnimators,
+                                           std::move(selections)) },
             { "base", base },
             { "o", outerForces },
             // Aether extension: native serialization does not retain every
@@ -1918,13 +1957,23 @@ namespace motion {
             }
         };
 
-        const auto restoreAnimatorBucket = [this, &restoreVariableAnimator](
-            const tTJSVariant &array, auto &bucket) {
+        const auto restoreAnimatorBucket =
+            [this, &readNumber, &restoreVariableAnimator](
+                const tTJSVariant &array, auto &bucket) {
             if(array.Type() != tvtObject ||
                array.AsObjectNoAddRef() == nullptr) {
                 return;
             }
-            bucket.clear();
+            const bool selector = &bucket == &_type8ControllerAnimators;
+            if(selector) {
+                if(!_selectorEnabled)
+                    return;
+                // A transferred pose can omit options present on this model.
+                // Initialize those to their authored defaults.
+                syncSelectorControlsLike_0x670D1C();
+            } else {
+                bucket.clear();
+            }
             const auto count = getObjectCount(array);
             for(tjs_int index = 0; index < count; ++index) {
                 tTJSVariant item;
@@ -1938,6 +1987,20 @@ namespace motion {
                     continue;
                 }
                 const auto label = detail::narrow(labelValue);
+                // Old saves may carry two conflicting fades for the same
+                // part. The active selector owns its outputs even on frame 0.
+                if(selector && !_disabledVariableInputs.count(label)) {
+                    double selected = 0;
+                    if(_runtime->activeMotion &&
+                       _runtime->activeMotion->selectorControls.count(label) &&
+                       readNumber(item, TJS_W("value"), selected))
+                        setVariable(detail::widen(label), selected);
+                    continue;
+                }
+                if(&bucket == &_type7ControllerAnimators &&
+                   _disabledVariableInputs.count(label)) {
+                    continue;
+                }
                 tTJSVariant animator;
                 if(!getObjectProperty(item, TJS_W("animator"), animator) ||
                    animator.Type() != tvtObject) {

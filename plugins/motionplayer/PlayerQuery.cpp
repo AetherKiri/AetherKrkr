@@ -727,6 +727,8 @@ namespace motion {
     void Player::setVariableResolvedWeightLike_0x671228(
         const std::string &key, double value, double transition,
         double easeWeight) {
+        if(_disabledVariableInputs.count(key))
+            return;
         _layersDirty = true;
         const auto *activeMotion = _runtime->activeMotion.get();
         const auto bindingIt = activeMotion
@@ -940,7 +942,7 @@ namespace motion {
     void Player::setVariable(ttstr label, double value, double transition,
                              double ease) {
         const auto key = detail::narrow(label);
-        if(key.empty()) {
+        if(key.empty() || (_nativeBackend && _disabledVariableInputs.count(key))) {
             return;
         }
 

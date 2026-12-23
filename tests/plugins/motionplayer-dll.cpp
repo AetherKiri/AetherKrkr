@@ -2764,6 +2764,8 @@ TEST_CASE("motionplayer skip settles queued selector option transitions") {
 
     motion::Player player;
     player.loadFromSnapshot(snapshot);
+    REQUIRE(player.getVariable(TJS_W("arm_down")) == Catch::Approx(1.0));
+    player.setVariable(TJS_W("arm_type"), 1.0);
     player.setVariable(TJS_W("arm_type"), 0.0, 15.0, 0.0);
     REQUIRE(player.getVariable(TJS_W("arm_down")) == Catch::Approx(0.0));
 
@@ -2771,6 +2773,108 @@ TEST_CASE("motionplayer skip settles queued selector option transitions") {
     REQUIRE(player.getVariable(TJS_W("arm_type")) == Catch::Approx(0.0));
     REQUIRE(player.getVariable(TJS_W("arm_down")) == Catch::Approx(1.0));
     REQUIRE(player.getVariable(TJS_W("arm_up")) == Catch::Approx(0.0));
+}
+
+TEST_CASE("emote assigns each pose fade to one controller", "[motion][emote]") {
+    ensurePluginRuntime();
+    auto snapshot = std::make_shared<motion::detail::MotionSnapshot>();
+    snapshot->path = "unit/pose-options.psb";
+    snapshot->variableLabels = {"pose", "fade_a", "fade_b", "fade_c", "other"};
+    snapshot->controllerBindings["pose"] = {8, 0, "selectorControl", "label"};
+    auto &selector = snapshot->selectorControls["pose"];
+    selector.label = "pose";
+    for(int i = 0; i < 4; ++i) {
+        const auto &label = snapshot->variableLabels[i + 1];
+        snapshot->controllerBindings[label] = {7, i, "transitionControl", "label"};
+        snapshot->fixedControllerOutputs.push_back({label, 7, i, "label"});
+        if(i < 3)
+            selector.options.push_back({label, 1.0, 0.0});
+    }
+
+    motion::Player player;
+    player.loadFromSnapshot(snapshot);
+    const auto checkPose = [&](double a, double b, double c) {
+        CHECK(player.getVariable(TJS_W("fade_a")) == Catch::Approx(a).margin(1e-6));
+        CHECK(player.getVariable(TJS_W("fade_b")) == Catch::Approx(b).margin(1e-6));
+        CHECK(player.getVariable(TJS_W("fade_c")) == Catch::Approx(c).margin(1e-6));
+    };
+    REQUIRE(player.getSelectorEnabled());
+    checkPose(0, 1, 1);
+
+    SECTION("script writes cannot hide the chosen pose") {
+        const auto keys = player.getVariableKeys();
+        REQUIRE(variantCount(keys) == 2);
+        CHECK(ttstr(getIndex(keys, 0)) == TJS_W("pose"));
+        CHECK(ttstr(getIndex(keys, 1)) == TJS_W("other"));
+        player.setVariable(TJS_W("fade_a"), 1.0, 12.0);
+        player.setVariable(TJS_W("fade_b"), 0.0);
+        player.setVariable(TJS_W("other"), 0.25);
+        player.frameProgress(15.0);
+        checkPose(0, 1, 1);
+        CHECK(player.getVariable(TJS_W("other")) == Catch::Approx(0.25));
+    }
+    SECTION("an old save contains contradictory transition and selector values") {
+        const auto fade = [](const tjs_char *key, double value) {
+            return motion::detail::makeDictionary({{"label", key}, {"value", value}});
+        };
+        player.setVariable(TJS_W("pose"), 2.0);
+        player.unserialize(motion::detail::makeDictionary({
+            {"transition", motion::detail::makeArray({
+                fade(TJS_W("fade_a"), 1), fade(TJS_W("fade_b"), 0),
+                fade(TJS_W("other"), 0.75)})},
+            {"s", motion::detail::makeArray({
+                fade(TJS_W("fade_a"), 0), fade(TJS_W("fade_b"), 1)})},
+        }));
+        checkPose(0, 1, 1);
+        player.frameProgress(0);
+        player.frameProgress(30);
+        checkPose(0, 1, 1);
+        CHECK(player.getVariable(TJS_W("other")) == Catch::Approx(0.75));
+        CHECK(variantCount(getProp(player.serialize(), TJS_W("transition"))) == 1);
+    }
+    SECTION("a pose transition survives a save between frames") {
+        player.setVariable(TJS_W("pose"), 2.0, 12.0);
+        player.frameProgress(3.0);
+        checkPose(0.25, 1, 0.75);
+        const auto state = player.serialize();
+        player.setVariable(TJS_W("pose"), 1.0);
+        player.unserialize(state);
+        checkPose(0.25, 1, 0.75);
+        player.frameProgress(9.0);
+        checkPose(1, 1, 0);
+        CHECK(player.getVariable(TJS_W("pose")) == 2.0);
+    }
+    SECTION("a native selection works without per-option curves") {
+        player.unserialize(motion::detail::makeDictionary({
+            {"s", motion::detail::makeArray({motion::detail::makeDictionary({
+                {"label", TJS_W("pose")}, {"value", 2}})})},
+        }));
+        player.frameProgress(0.0);
+        checkPose(1, 1, 0);
+    }
+    SECTION("disabling selectors restores independent transitions") {
+        player.setSelectorEnabled(false);
+        REQUIRE(variantCount(player.getVariableKeys()) == 4);
+        player.setVariable(TJS_W("fade_a"), 0.75);
+        player.setVariable(TJS_W("fade_b"), 0.25);
+        player.setVariable(TJS_W("pose"), 1.0);
+        const auto state = player.serialize();
+        player.unserialize(state);
+        player.frameProgress(1.0);
+        checkPose(0.75, 0.25, 0);
+        player.setSelectorEnabled(true);
+        checkPose(0, 1, 1);
+    }
+    SECTION("a replacement model can control the same fades directly") {
+        auto next = std::make_shared<motion::detail::MotionSnapshot>();
+        next->path = "unit/independent-fade.psb";
+        next->variableLabels = {"fade_a"};
+        next->controllerBindings["fade_a"] = {7, 0, "transitionControl", "label"};
+        player.loadFromSnapshot(next);
+        player.setVariable(TJS_W("fade_a"), 0.5);
+        player.frameProgress(1.0);
+        CHECK(player.getVariable(TJS_W("fade_a")) == Catch::Approx(0.5));
+    }
 }
 
 TEST_CASE("motionplayer interpolates sparse default timeline variables") {
