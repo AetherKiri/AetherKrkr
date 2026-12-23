@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -32,6 +33,72 @@
 #define LOGGER spdlog::get("plugin")
 
 namespace motion::detail {
+
+    ExpressionGraph::Route ExpressionGraph::route(float start, float target) const {
+        // sub_65F35C selects the shortest reachable sequence of ranges.
+        // Treat each group of equivalent frames as one vertex. The first
+        // and last vertices are the actual (possibly fractional) poses.
+        Route result{start, target, 0, {}};
+        const size_t end = nodes.size() + 1;
+        const std::vector<float> first{start}, last{target};
+        const auto vertex = [&](size_t i) -> const std::vector<float> & {
+            return i == 0 ? first : i == end ? last : nodes[i - 1];
+        };
+        struct Visit {
+            float distance = std::numeric_limits<float>::infinity();
+            bool settled = false;
+            size_t previous = 0;
+            Segment interval;
+        };
+        std::vector<Visit> visits(end + 1);
+        visits[0].distance = 0;
+        for(;;) {
+            size_t current = end;
+            for(size_t i = 0; i < end; ++i) {
+                if(!visits[i].settled && visits[i].distance < visits[current].distance)
+                    current = i;
+            }
+            if(current == end)
+                break;
+            visits[current].settled = true;
+            for(size_t i = 1; i <= end; ++i) {
+                if(visits[i].settled)
+                    continue;
+                for(float a : vertex(current)) {
+                    for(float b : vertex(i)) {
+                        const float cost = visits[current].distance + std::abs(b - a);
+                        if(cost >= visits[i].distance)
+                            continue;
+                        for(const auto &[low, high] : edges) {
+                            if(low <= std::min(a, b) && std::max(a, b) <= high) {
+                                visits[i] = {cost, false, current, {a, b}};
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // An isolated expression has no intermediate frames.
+        if(std::isfinite(visits[end].distance)) {
+            result.length = visits[end].distance;
+            for(size_t i = end; i != 0; i = visits[i].previous)
+                result.segments.push_back(visits[i].interval);
+            std::reverse(result.segments.begin(), result.segments.end());
+        }
+        return result;
+    }
+
+    float ExpressionGraph::Route::sample(double fraction) const {
+        double remaining = length * fraction;
+        for(const auto &[from, to] : segments) {
+            const double span = std::abs(to - from);
+            if(remaining < span)
+                return static_cast<float>(from + std::copysign(remaining, to - from));
+            remaining -= span;
+        }
+        return target;
+    }
 
     namespace {
         using psb::dictionaryBool;
@@ -497,6 +564,40 @@ namespace motion::detail {
             }
         }
 
+        void collectExpressionGraph(const std::shared_ptr<PSB::PSBDictionary> &dic,
+                                    const std::string &label, MotionSnapshot &snapshot) {
+            const auto edges = dictionaryList(dic, {"edge"});
+            if(!edges)
+                return;
+            ExpressionGraph graph;
+            const auto values = [](const auto &item) {
+                std::vector<float> frames;
+                if(const auto list = std::dynamic_pointer_cast<PSB::PSBList>(item)) {
+                    for(const auto &value : *list) {
+                        auto number = valueNumber(value);
+                        if(!number || !std::isfinite(*number))
+                            return std::vector<float>{};
+                        frames.push_back(static_cast<float>(*number));
+                    }
+                }
+                return frames;
+            };
+            for(const auto &item : *edges) {
+                const auto frames = values(item);
+                if(frames.size() == 2)
+                    graph.edges.push_back(std::minmax(frames[0], frames[1]));
+            }
+            if(const auto nodes = dictionaryList(dic, {"node"})) {
+                for(const auto &item : *nodes) {
+                    auto frames = values(item);
+                    if(frames.size() > 1)
+                        graph.nodes.push_back(std::move(frames));
+                }
+            }
+            if(!graph.edges.empty())
+                snapshot.expressionGraphs[label] = std::move(graph);
+        }
+
         void collectControlBindings(
             const std::shared_ptr<const PSB::PSBDictionary> &base,
             const char *listKey,
@@ -527,6 +628,8 @@ namespace motion::detail {
                        label && !label->empty()) {
                         recordControllerBinding(snapshot, *label, type, index,
                                                 listKey, role.c_str());
+                        if(type == 4 || type == 5)
+                            collectExpressionGraph(dic, *label, snapshot);
                     }
                 }
                 ++index;

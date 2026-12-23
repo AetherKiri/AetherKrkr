@@ -1149,6 +1149,15 @@ namespace internal {
                 return 0;
             }
 
+            // Array inherits the dictionary GetCount implementation, which
+            // counts methods and properties, not indexed timeline/key frames.
+            iTJSNativeInstance *array = nullptr;
+            if(TJS_SUCCEEDED(object.AsObjectNoAddRef()->NativeInstanceSupport(
+                   TJS_NIS_GETINSTANCE, TJSGetArrayClassID(), &array)) && array) {
+                return static_cast<tjs_int>(
+                    static_cast<tTJSArrayNI *>(array)->Items.size());
+            }
+
             tjs_int count = 0;
             return TJS_SUCCEEDED(object.AsObjectClosureNoAddRef().GetCount(
                        &count, nullptr, nullptr, nullptr))

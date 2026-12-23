@@ -182,6 +182,34 @@ namespace {
         return value;
     }
 
+    // Old pose transfers started the entire demo catalogue in parallel.
+    // Subsequent transfers could truncate it at the TJS Array member count
+    // (26), dropping the actual idle loop. Only repair this synchronized,
+    // catalogue-ordered batch; individual sample requests are valid.
+    size_t legacyDemoBatchSize(const motion::detail::PlayerRuntime &runtime) {
+        const auto &catalogue = runtime.activeMotion->mainTimelineLabels;
+        const auto &playing = runtime.playingTimelineLabels;
+        constexpr size_t oldArrayMemberCount = 26;
+        if(catalogue.size() < oldArrayMemberCount ||
+           playing.size() < oldArrayMemberCount) {
+            return 0;
+        }
+
+        const double time = runtime.timelines.at(playing.front()).currentTime;
+        size_t index = 0;
+        for(; index < catalogue.size() && index < playing.size(); ++index) {
+            const auto &label = playing[index];
+            const auto &state = runtime.timelines.at(label);
+            if(label != catalogue[index] || label.compare(0, 7, "sample_") != 0 ||
+               state.flags != motion::TimelinePlayFlagParallel ||
+               state.currentTime != time || state.blendRatio != 1.0 ||
+               state.blendAnimator.active || state.blendAutoStop) {
+                break;
+            }
+        }
+        return index == oldArrayMemberCount || index == catalogue.size() ? index : 0;
+    }
+
     std::uint32_t swapPackedRbLike_0x6CD710(std::uint32_t packedColor) {
         return (packedColor & 0xFF00FF00u) |
             ((packedColor >> 16) & 0xFFu) |
@@ -1709,6 +1737,10 @@ namespace motion {
             extension->serializeControlState(
                 *this, eye, bust, hair, parts);
         }
+        // Without the blink extension the expression controller still
+        // owns the in-flight eye pose, just like the eyebrow controller.
+        if(!_type4ControllerAnimators.empty() && !getObjectCount(eye))
+            eye = serializeAnimatorBucket(_type4ControllerAnimators);
         const auto physics = detail::makeDictionary({
             { "bust", bust },
             { "h", hair },
@@ -1886,9 +1918,8 @@ namespace motion {
             }
         };
 
-        const auto restoreAnimatorBucket = [&restoreVariableAnimator](
-                                               const tTJSVariant &array,
-                                               auto &bucket) {
+        const auto restoreAnimatorBucket = [this, &restoreVariableAnimator](
+            const tTJSVariant &array, auto &bucket) {
             if(array.Type() != tvtObject ||
                array.AsObjectNoAddRef() == nullptr) {
                 return;
@@ -1910,9 +1941,21 @@ namespace motion {
                 tTJSVariant animator;
                 if(!getObjectProperty(item, TJS_W("animator"), animator) ||
                    animator.Type() != tvtObject) {
-                    animator = item;
+                    // The blink extension stores the expression under rq
+                    // and the blink phase in the enclosing record.
+                    if(&bucket == &_type4ControllerAnimators) {
+                        if(!getObjectProperty(item, TJS_W("rq"), animator) ||
+                           animator.Type() != tvtObject)
+                            continue;
+                    } else {
+                        animator = item;
+                    }
                 }
-                restoreVariableAnimator(animator, bucket[label]);
+                auto &state = bucket[label];
+                restoreVariableAnimator(animator, state);
+                // The first draw after load can be progress(0).
+                _variableValues[label] = state.currentValue;
+                ensureEvalResultSlotLike_0x686944(label) = state.currentValue;
             }
         };
 
@@ -1946,6 +1989,7 @@ namespace motion {
 
         tTJSVariant serializedEye;
         getObjectProperty(data, TJS_W("eye"), serializedEye);
+        restoreAnimatorBucket(serializedEye, _type4ControllerAnimators);
 
         if(getObjectProperty(data, TJS_W("base"), value) &&
            value.Type() == tvtObject) {
@@ -2079,7 +2123,6 @@ namespace motion {
                 serializedHair, serializedParts);
         }
 
-        bool restoredTimelines = false;
         tTJSVariant serializedTimelines;
         bool hasSerializedTimelines =
             getObjectProperty(data, TJS_W("t"), serializedTimelines) &&
@@ -2098,7 +2141,20 @@ namespace motion {
                 detail::primeTimelineStates(_runtime->timelines,
                                             *_runtime->activeMotion);
             }
-            _runtime->playingTimelineLabels.clear();
+            // sub_675834 replaces the control list, including when it is
+            // empty. A model clip selected by play() is separate from those
+            // controls and must survive a pose transfer across models.
+            const auto *model = _runtime->activeMotion.get();
+            const auto root = detail::narrow(_motionKey);
+            const bool keepRoot = model && !restoreMotion &&
+                getTimelinePlaying(_motionKey) &&
+                !exactMotionBackendTimelineFlags(root, model->mainTimelineLabels,
+                                                  model->diffTimelineLabels);
+            auto &playing = _runtime->playingTimelineLabels;
+            for(auto &[label, state] : _runtime->timelines) {
+                state.playing = false;
+            }
+            playing.clear();
 
             const auto count = getObjectCount(serializedTimelines);
             for(tjs_int index = 0; index < count; ++index) {
@@ -2121,11 +2177,11 @@ namespace motion {
                     continue;
                 }
 
-                restoredTimelines = true;
-                it->second.playing = true;
-                _runtime->playingTimelineLabels.push_back(key);
+                if(!it->second.playing) {
+                    it->second.playing = true;
+                    playing.push_back(key);
+                }
                 it->second.controlInitialized = false;
-                it->second.controlLastAppliedTime = it->second.currentTime;
                 it->second.controlFrameCursor.clear();
                 it->second.controlTrackValues.clear();
                 it->second.controlTrackAnimators.clear();
@@ -2144,6 +2200,8 @@ namespace motion {
                    currentTimeValue.Type() != tvtVoid) {
                     it->second.currentTime = currentTimeValue.AsReal();
                 }
+
+                it->second.controlLastAppliedTime = it->second.currentTime;
 
                 tTJSVariant blendRatioValue;
                 if(getObjectProperty(item, TJS_W("blendRatio"), blendRatioValue) &&
@@ -2207,22 +2265,32 @@ namespace motion {
                 }
                 readBool(item, TJS_W("s"), it->second.blendAutoStop);
             }
+
+            tTJSVariant legacy;
+            if(model && getObjectProperty(data, TJS_W("timelines"), legacy) &&
+               legacy.Type() == tvtObject) {
+                const auto demos = legacyDemoBatchSize(*_runtime);
+                if(demos) {
+                    for(size_t i = 0; i < demos; ++i) {
+                        _runtime->timelines.at(playing[i]).playing = false;
+                    }
+                    playing.erase(playing.begin(), playing.begin() + demos);
+                    const auto idle = preferredMotionBackendIdleTimeline(
+                        model->diffTimelineLabels);
+                    if(playing.empty() && !idle.empty()) {
+                        playTimeline(detail::widen(idle),
+                                     TimelinePlayFlagParallel |
+                                         TimelinePlayFlagDifference);
+                    }
+                }
+            }
+            if(keepRoot && !_runtime->timelines.at(root).playing) {
+                _runtime->timelines.at(root).playing = true;
+                playing.insert(playing.begin(), root);
+            }
         }
 
-        if(!restoredTimelines && ensureMotionLoaded()) {
-            if(_runtime->timelines.empty()) {
-                detail::primeTimelineStates(_runtime->timelines,
-                                            *_runtime->activeMotion);
-            }
-            const auto &primary = !_runtime->activeMotion->mainTimelineLabels.empty()
-                ? _runtime->activeMotion->mainTimelineLabels
-                : _runtime->activeMotion->diffTimelineLabels;
-            for(const auto &label : primary) {
-                playTimeline(detail::widen(label), PlayFlagForce);
-            }
-        }
-
-        if(restoredTimelines && _nativeBackend && _runtime->activeMotion) {
+        if(hasSerializedTimelines && _nativeBackend && _runtime->activeMotion) {
             const auto nativeTimelineLabels = [this](
                 const char *countMethod, const char *labelMethod) {
                 std::vector<MotionBackendValue> countResults;
@@ -2290,7 +2358,7 @@ namespace motion {
             // never received PlayTimeline.  The script therefore skipped its
             // own restart and the visible model froze after its initial pose.
             // Rebuild the native timeline set from restored state atomically.
-            if(!nativeTimelines.empty()) {
+            if(!mainLabels.empty() || !diffLabels.empty()) {
                 invokeNativeBackend(
                     "stoptimeline", {MotionBackendValue::String({})});
                 for(const auto &timeline : nativeTimelines) {

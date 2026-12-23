@@ -40,6 +40,21 @@ namespace motion::detail {
         std::string role;
     };
 
+    // Eye and eyebrow frames lie on separate continuous intervals. A node
+    // joins equivalent poses on different intervals at zero animation cost.
+    struct ExpressionGraph {
+        using Segment = std::pair<float, float>;
+        std::vector<Segment> edges;
+        std::vector<std::vector<float>> nodes;
+
+        struct Route {
+            float start = 0, target = 0, length = 0;
+            std::vector<Segment> segments;
+            float sample(double fraction) const;
+        };
+        Route route(float start, float target) const;
+    };
+
     struct SelectorControlOption {
         std::string label;
         double offValue = 0.0;
@@ -263,6 +278,7 @@ namespace motion::detail {
         std::unordered_map<std::string, std::pair<double, double>> variableRanges;
         std::unordered_map<std::string, std::vector<VariableFrameInfo>> variableFrames;
         std::unordered_map<std::string, VariableControllerBinding> controllerBindings;
+        std::unordered_map<std::string, ExpressionGraph> expressionGraphs;
         std::unordered_set<std::string> instantVariableLabels;
         std::unordered_map<std::string, SelectorControlBinding> selectorControls;
         std::vector<FixedControllerOutputBinding> fixedControllerOutputs;
@@ -630,8 +646,11 @@ namespace motion::detail {
         std::vector<PreparedRenderItem> preparedRenderItems;  // player+936/944
         // Parent motion players propagate a large shared variable table to
         // every nested E-mote part. Remember the last inherited values so an
-        // unchanged input does not dirty the entire child model again.
+        // unchanged input does not dirty the entire child model again. These
+        // belong to the parent node and survive a child snapshot load during
+        // the same evaluation, after the parent has supplied the pose.
         std::unordered_map<std::string, double> inheritedVariableInputs;
+        std::unordered_map<std::string, ExpressionGraph::Route> expressionRoutes;
         // Layer evaluation overlays persistent, evaluated and inherited
         // variables on every tick. Retain the union's nodes between ticks so
         // stable E-mote variable tables update values in place instead of
@@ -723,7 +742,7 @@ namespace motion::detail {
             lastD3DRasterPublishUs = 0;
             nativeBackendGpuFrameLifetime.reset();
             nativeBackendGpuFrameCount = 0;
-            inheritedVariableInputs.clear();
+            expressionRoutes.clear();
             effectiveVariableScratch.clear();
             effectiveVariableScratchGeneration = 0;
             preparedRenderItems.clear();

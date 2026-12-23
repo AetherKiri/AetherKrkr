@@ -892,20 +892,17 @@ namespace motion {
                     return;
                 }
                 case 6: {
-                    if(bindingIt->second.role == "label") {
-                        eraseControllerAnimatorStateLike_0x671228(key);
-                        const double directValue =
-                            static_cast<double>(static_cast<int>(value));
-                        _variableValues[key] = directValue;
-                        ensureEvalResultSlotLike_0x686944(key) = directValue;
-                        _evalResultValues[key] = directValue;
-                        _emoteDirty = true;
-                        return;
-                    }
                     auto &state = _type6ControllerAnimators[key];
-                    ensureEvalResultSlotLike_0x686944(key);
-                    queueControllerLikeBinary(state, value, transition,
-                                              easeWeight);
+                    if(bindingIt->second.role == "label") {
+                        // Mouth shape is discrete and independent of the
+                        // animated speech level. Keep both in the serialized
+                        // controller state (libgame.so sub_674764).
+                        queueControllerLikeBinary(state, std::trunc(value),
+                                                  0.0, 1.0);
+                    } else {
+                        queueControllerLikeBinary(state, value, transition,
+                                                  easeWeight);
+                    }
                     _emoteDirty = true;
                     return;
                 }

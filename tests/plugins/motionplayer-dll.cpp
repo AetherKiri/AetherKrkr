@@ -1821,13 +1821,30 @@ TEST_CASE("emoteplayer transfers a pose without replacing the bound clip",
     clip.owner = "body";
     clip.label = "standing";
     clip.totalFrames = 60;
+    snapshot->mainTimelineLabels = {"sample_a", "sample_b"};
+    snapshot->diffTimelineLabels = {"waiting_loop"};
     snapshot->variableRanges["mouth"] = {-1.0, 3.5};
     player.getPlayer().loadFromSnapshot(snapshot);
     player.setChara(TJS_W("body"));
     REQUIRE(player.play(TJS_W("standing"), motion::PlayFlagForce));
+    player.playTimeline(TJS_W("sample_a"), motion::TimelinePlayFlagParallel);
     player.unserialize(empty);
     CHECK(player.getChara() == TJS_W("body"));
     CHECK(player.getPlayer().getMotion() == TJS_W("standing"));
+    CHECK(player.isTimelinePlaying(TJS_W("standing")));
+    CHECK_FALSE(player.isTimelinePlaying(TJS_W("sample_a")));
+    CHECK_FALSE(player.isTimelinePlaying(TJS_W("sample_b")));
+    CHECK_FALSE(player.isTimelinePlaying(TJS_W("waiting_loop")));
+    CHECK(variantCount(player.getPlayingTimelineInfoList()) == 1);
+
+    const auto other = motion::detail::makeDictionary({
+        {"label", TJS_W("other_model_only")},
+    });
+    player.unserialize(motion::detail::makeDictionary({
+        {"t", motion::detail::makeArray({other})},
+    }));
+    CHECK(variantCount(player.getPlayingTimelineInfoList()) == 1);
+    CHECK(player.isTimelinePlaying(TJS_W("standing")));
 
     const auto range = player.getVariableRange(TJS_W("mouth"));
     CHECK(getProp(range, TJS_W("min")).AsReal() == -1.0);
@@ -1836,6 +1853,149 @@ TEST_CASE("emoteplayer transfers a pose without replacing the bound clip",
     const auto values = player.getPlayer().getVariableRange(TJS_W("mouth"));
     CHECK(getIndex(values, 0).AsReal() == -1.0);
     CHECK(getIndex(values, 1).AsReal() == 3.5);
+}
+
+TEST_CASE("emote restores only requested controls and repairs old demo batches",
+          "[motion][emote]") {
+    ensurePluginRuntime();
+    auto snapshot = std::make_shared<motion::detail::MotionSnapshot>();
+    snapshot->path = "unit/pose-transfer.psb";
+    for(int i = 0; i < 36; ++i) {
+        snapshot->mainTimelineLabels.push_back("sample_" + std::to_string(i));
+    }
+    snapshot->diffTimelineLabels = {"waiting_loop", "gesture"};
+    motion::EmotePlayer player(motion::ResourceManager{});
+    player.getPlayer().loadFromSnapshot(snapshot);
+    const ttstr idle(TJS_W("waiting_loop"));
+    const int parallel = motion::TimelinePlayFlagParallel;
+    const int diff = parallel | motion::TimelinePlayFlagDifference;
+    const auto restore = [&] {
+        const auto saved = player.serialize();
+        player.stopTimeline(TJS_W(""));
+        player.unserialize(saved);
+    };
+
+    SECTION("a single explicitly selected sample remains playable") {
+        player.playTimeline(TJS_W("sample_0"), parallel);
+        player.playTimeline(TJS_W("gesture"), diff);
+        restore();
+        CHECK(player.isTimelinePlaying(TJS_W("sample_0")));
+        CHECK(player.isTimelinePlaying(TJS_W("gesture")));
+        CHECK_FALSE(player.isTimelinePlaying(idle));
+    }
+    SECTION("a truncated legacy batch lost its idle track") {
+        for(int i = 0; i < 26; ++i) {
+            player.playTimeline(player.getMainTimelineLabelAt(i), parallel);
+        }
+        player.progress(408.0);
+        restore();
+        REQUIRE(variantCount(player.getPlayingTimelineInfoList()) == 1);
+        CHECK(player.isTimelinePlaying(idle));
+        CHECK(player.getPlayingTimelineFlagsAt(0) == diff);
+        CHECK_FALSE(player.isTimelinePlaying(TJS_W("sample_0")));
+    }
+    SECTION("a saved idle after the old array limit keeps its phase") {
+        for(int i = 0; i < 36; ++i) {
+            player.playTimeline(player.getMainTimelineLabelAt(i), parallel);
+        }
+        player.playTimeline(idle, diff);
+        player.progress(250.0);
+        restore();
+        const auto active = player.getPlayingTimelineInfoList();
+        REQUIRE(variantCount(active) == 1);
+        CHECK(player.isTimelinePlaying(idle));
+        CHECK(getProp(getIndex(active, 0), TJS_W("currentTime")).AsReal() ==
+              Catch::Approx(15.0));
+    }
+    SECTION("parallel tracks with different clocks are intentional") {
+        for(int i = 0; i < 36; ++i) {
+            player.playTimeline(player.getMainTimelineLabelAt(i), parallel);
+            player.progress(20.0);
+        }
+        restore();
+        CHECK(variantCount(player.getPlayingTimelineInfoList()) == 36);
+    }
+}
+
+TEST_CASE("emote keeps the mouth pose separate from timed speech and breathing",
+          "[motion][emote]") {
+    ensurePluginRuntime();
+    const int fps = GENERATE(30, 60, 120);
+    auto snapshot = std::make_shared<motion::detail::MotionSnapshot>();
+    snapshot->path = "unit/talking.psb";
+    snapshot->controllerBindings["mouth"] = {6, 0, "mouthControl", "label"};
+    snapshot->controllerBindings["talk"] = {6, 0, "mouthControl", "talkLabel"};
+    snapshot->diffTimelineLabels = {"waiting_loop"};
+    auto &control = snapshot->timelineControlByLabel["waiting_loop"];
+    control.loopBegin = 0;
+    control.loopEnd = control.lastTime = 181;
+    motion::EmotePlayer player(motion::ResourceManager{});
+    player.getPlayer().loadFromSnapshot(snapshot);
+    player.playTimeline(TJS_W("waiting_loop"), 3);
+    player.setVariable(TJS_W("mouth"), 30.0, 18.0);
+    player.setVariable(TJS_W("talk"), 8.0, 18.0);
+    for(int i = 0; i < fps / 3; ++i) {
+        player.progress(1000.0 / fps);
+    }
+    CHECK(player.getVariable(TJS_W("mouth")) == 30);
+    CHECK(player.getVariable(TJS_W("talk")) == Catch::Approx(8.0));
+    const auto saved = player.serialize();
+    player.setVariable(TJS_W("mouth"), 1.0);
+    player.setVariable(TJS_W("talk"), 0.0);
+    player.unserialize(saved);
+    player.progress(0);
+    CHECK(player.getVariable(TJS_W("mouth")) == 30);
+    CHECK(player.getVariable(TJS_W("talk")) == Catch::Approx(8.0));
+    player.setVariable(TJS_W("talk"), 0.0);
+    for(int i = 0; i < fps * 3; ++i) {
+        player.progress(1000.0 / fps);
+    }
+    CHECK(player.getVariable(TJS_W("talk")) == 0);
+    CHECK(player.getVariable(TJS_W("mouth")) == 30);
+    const auto active = player.getPlayingTimelineInfoList();
+    REQUIRE(variantCount(active) == 1);
+    CHECK(getProp(getIndex(active, 0), TJS_W("currentTime")).AsReal() ==
+          Catch::Approx(19.0));
+}
+
+TEST_CASE("emote follows connected expression ranges without crossing a blink",
+          "[motion][emote]") {
+    ensurePluginRuntime();
+    auto snapshot = std::make_shared<motion::detail::MotionSnapshot>();
+    snapshot->path = "unit/expressions.psb";
+    snapshot->controllerBindings["eye"] = {4, 0, "eyeControl", "label"};
+    auto &graph = snapshot->expressionGraphs["eye"];
+    graph.edges = {{-10, 5}, {6, 20}, {30, 30}};
+    graph.nodes = {{4, 6}, {5, 30}};
+    // 6 and 4 represent the same pose. Frame 5 closes the eye.
+    CHECK(graph.route(20, 3).length == 15);
+    CHECK(graph.route(3, 20).sample(0.1) == Catch::Approx(6.5));
+    CHECK(graph.route(20, 29).sample(0.2) == 29);
+
+    motion::EmotePlayer player(motion::ResourceManager{});
+    player.getPlayer().loadFromSnapshot(snapshot);
+    player.setVariable(TJS_W("eye"), 20.0);
+    player.setVariable(TJS_W("eye"), 3.0, 30.0);
+    player.frameProgress(27.0);
+    CHECK(player.getVariable(TJS_W("eye")) == Catch::Approx(6.5).margin(0.001));
+    const auto saved = player.serialize();
+    player.setVariable(TJS_W("eye"), 5.0);
+    player.unserialize(saved);
+    player.frameProgress(2.0);
+    CHECK(player.getVariable(TJS_W("eye")) == Catch::Approx(3.5).margin(0.001));
+    player.frameProgress(1.0);
+    CHECK(player.getVariable(TJS_W("eye")) == Catch::Approx(3.0).margin(0.001));
+}
+
+TEST_CASE("emote chooses the shortest path between connected expressions",
+          "[motion][emote]") {
+    motion::detail::ExpressionGraph graph;
+    graph.edges = {{0, 10}, {11, 20}, {21, 30}, {31, 49}};
+    graph.nodes = {{10, 11, 21, 31}, {0, 49}};
+    const auto path = graph.route(1, 48);
+    CHECK(path.length == 2);
+    CHECK(path.sample(0.25) == Catch::Approx(0.5));
+    CHECK(path.sample(0.75) == Catch::Approx(48.5));
 }
 
 TEST_CASE("emote difference fades preserve the main timeline and easing",
@@ -2469,6 +2629,7 @@ TEST_CASE("motionplayer samples nested entrances through their authored final po
     parent.setChara(motion::detail::widen(owner));
     parent.loadFromSnapshot(snapshot);
     REQUIRE(parent.playMotionLike_0x6B2284(TJS_W("main"), motion::PlayFlagForce));
+    parent.setVariable(TJS_W("eye_open"), 20.0);
     parent.frameProgress(140.0);
     auto &runtime = motion::PlayerTestAccess::evaluateLayers(parent);
     REQUIRE(runtime.nodes.size() == 2);
@@ -2477,6 +2638,10 @@ TEST_CASE("motionplayer samples nested entrances through their authored final po
     CHECK(motion::PlayerTestAccess::evaluatedTime(*child) == Catch::Approx(140.0));
     auto &childRuntime = motion::PlayerTestAccess::evaluateLayers(*child);
     REQUIRE(childRuntime.nodes.size() == 2);
+    // The first draw can be retained for an entire crossfade. The child
+    // must receive the parent pose even when it loads during this draw.
+    REQUIRE(childRuntime.inheritedVariableInputs.count("eye_open") == 1);
+    CHECK(childRuntime.inheritedVariableInputs.at("eye_open") == 20.0);
     CHECK(childRuntime.nodes[1].accumulated.m11 == Catch::Approx(1.0));
     CHECK(childRuntime.nodes[1].accumulated.m22 == Catch::Approx(1.0));
 

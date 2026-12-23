@@ -2774,7 +2774,9 @@ namespace {
 
     template <typename AnimatorState>
     bool stepQueuedAnimatorLike_0x67D01C(AnimatorState &state, double dt,
-                                         double &outValue) {
+                                         double &outValue,
+                                         const motion::detail::ExpressionGraph *graph = nullptr,
+                                         motion::detail::ExpressionGraph::Route *route = nullptr) {
         double remaining = std::max(dt, 0.0);
 
         while(remaining > 0.0) {
@@ -2809,9 +2811,17 @@ namespace {
                 std::pow(std::clamp(static_cast<double>(state.progress), 0.0,
                                     1.0),
                          static_cast<double>(state.weight));
-            state.currentValue = static_cast<float>(
-                state.startValue +
-                (state.targetValue - state.startValue) * ratio);
+            if(graph && route) {
+                // Ease over the full route, skipping gaps between expressions.
+                // Rebuild lazily so an in-flight save resumes at its old phase.
+                if(route->start != state.startValue || route->target != state.targetValue)
+                    *route = graph->route(state.startValue, state.targetValue);
+                state.currentValue = route->sample(ratio);
+            } else {
+                state.currentValue = static_cast<float>(
+                    state.startValue +
+                    (state.targetValue - state.startValue) * ratio);
+            }
             remaining -= consume;
 
             if(state.progress >= 1.0f) {
@@ -13948,8 +13958,15 @@ namespace motion {
             [this](auto &bucket, double controllerDt) {
                 for(auto &[label, state] : bucket) {
                     double steppedValue = state.currentValue;
+                    const detail::ExpressionGraph *graph = nullptr;
+                    if((state.active || !state.queue.empty()) && _runtime->activeMotion) {
+                        const auto &graphs = _runtime->activeMotion->expressionGraphs;
+                        if(const auto it = graphs.find(label); it != graphs.end())
+                            graph = &it->second;
+                    }
                     const bool stillAnimating = stepQueuedAnimatorLike_0x67D01C(
-                        state, controllerDt, steppedValue);
+                        state, controllerDt, steppedValue, graph,
+                        graph ? &_runtime->expressionRoutes[label] : nullptr);
                     _variableValues[label] = steppedValue;
                     ensureEvalResultSlotLike_0x686944(label) = steppedValue;
                     _evalResultValues[label] = steppedValue;
