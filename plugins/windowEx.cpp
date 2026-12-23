@@ -1649,18 +1649,42 @@ struct Scripts {
         return TJS_S_OK;
     }
 
-    // 元の Scripts.eval を保存・復帰
+    // 元の Scripts.eval を保存・上書き・復帰
     static void Regist() {
+        if(evalOrig)
+            return;
+        iTJSDispatch2 *global = TVPGetScriptDispatch();
+        if(!global)
+            return;
+        tTJSVariant scripts;
+        const auto status = global->PropGet(
+            0, TJS_W("Scripts"), nullptr, &scripts, global);
+        global->Release();
+        if(TJS_FAILED(status) || scripts.Type() != tvtObject ||
+           !scripts.AsObjectNoAddRef())
+            return;
+        auto *dispatch = scripts.AsObjectNoAddRef();
         tTJSVariant var;
-        TVPExecuteExpression(TJS_W("Scripts.eval"), &var);
-        evalOrig = var.AsObject();
+        if(TJS_FAILED(dispatch->PropGet(
+               TJS_IGNOREPROP, TJS_W("eval"), nullptr, &var, dispatch)) ||
+           var.Type() != tvtObject || !var.AsObjectNoAddRef())
+            return;
+        auto *method = TJSCreateNativeClassMethod(&Scripts::eval);
+        if(!method)
+            return;
+        tTJSVariant wrapper(method);
+        method->Release();
+        const auto set_status = dispatch->PropSet(
+            TJS_MEMBERENSURE | TJS_STATICMEMBER,
+            TJS_W("eval"), nullptr, &wrapper, dispatch);
+        if(TJS_SUCCEEDED(set_status))
+            evalOrig = var.AsObject();
     }
 
     static void UnRegist() {
         if(!evalOrig)
             return;
-        // The attached wrapper has just been removed by ncbind. Restore
-        // the engine method before releasing our saved reference, so a
+        // Restore the engine method before releasing our saved reference, so a
         // script can unload windowEx and continue evaluating KAG tags.
         tTJSVariant original(evalOrig);
         evalOrig->Release();
@@ -1687,15 +1711,11 @@ iTJSDispatch2 *Scripts::evalOrig = nullptr; // Scripts.evalの元のオブジェ
 bool Scripts::outputErrorLogOnEval = true; // 切り替えフラグ
 
 // Scriptsに関数を追加
-NCB_ATTACH_FUNCTION(eval, Scripts, Scripts::eval);
 NCB_ATTACH_FUNCTION(setEvalErrorLog, Scripts, Scripts::setEvalErrorLog);
 
 ////////////////////////////////////////////////////////////////
 // コールバック指定
-
-static void PreRegistCallback() { Scripts::Regist(); }
-
-static void PostUnregistCallback() { Scripts::UnRegist(); }
-
-NCB_PRE_REGIST_CALLBACK(PreRegistCallback);
-NCB_POST_UNREGIST_CALLBACK(PostUnregistCallback);
+// Attach and restore Scripts.eval in the same PostRegist entry so a failure
+// during ClassRegist cannot roll back and delete the engine's Scripts.eval.
+NCB_REGISTER_CALLBACK(PostRegist, &Scripts::Regist, &Scripts::UnRegist,
+                      Scripts_eval);

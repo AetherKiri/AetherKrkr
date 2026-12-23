@@ -146,3 +146,39 @@ TEST_CASE("script unlink keeps active archive decoding until session teardown",
     CHECK(TVPXP3ArchiveExtractionFilter == nullptr);
     CHECK(runtime.evaluate(TJS_W("Plugins.unlink('xp3filter.dll')")).AsInteger() == 1);
 }
+
+TEST_CASE("win32dialog skips lazy System.inputString property getters",
+          "[plugin][startup]") {
+    WindowExRuntime runtime;
+    struct DialogCleanup {
+        ~DialogCleanup() {
+            ncbAutoRegister::UnloadModule(TJS_W("win32dialog.dll"));
+        }
+    } cleanup;
+    TVPScriptEngine->ExecScript(TJS_W(
+        "var lazyInputGetterCalls = 0;"
+        "class LazyInputSystem {"
+        " property inputString {"
+        "  getter { global.lazyInputGetterCalls++; throw 'missing lazy script'; }"
+        " }"
+        "}"
+        "global.System = new LazyInputSystem();"));
+    REQUIRE(ncbAutoRegister::LoadModule(TJS_W("win32dialog.dll")));
+    CHECK(runtime.evaluate(TJS_W("lazyInputGetterCalls")).AsInteger() == 0);
+    CHECK(ttstr(runtime.evaluate(TJS_W("typeof WIN32Dialog.inputBox"))) ==
+          TJS_W("Object"));
+}
+
+TEST_CASE("failed windowEx ClassRegist preserves engine Scripts.eval",
+          "[plugin][startup]") {
+    WindowExRuntime runtime;
+    const auto original = runtime.evaluate(TJS_W("Scripts.eval"));
+    TVPScriptEngine->ExecScript(TJS_W(
+        "property Pad { getter { throw 'pad lookup failed'; } }"));
+    CHECK_THROWS(ncbAutoRegister::LoadModule(TJS_W("windowEx.dll")));
+    CHECK(runtime.evaluate(TJS_W("Scripts.eval")).AsObjectNoAddRef() ==
+          original.AsObjectNoAddRef());
+    CHECK(runtime.evaluate(TJS_W("Scripts.eval('40 + 2')")).AsInteger() == 42);
+    CHECK(ttstr(runtime.evaluate(TJS_W("typeof Scripts.setEvalErrorLog"))) ==
+          TJS_W("undefined"));
+}
