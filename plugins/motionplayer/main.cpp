@@ -98,7 +98,8 @@ NCB_REGISTER_SUBCLASS_DELAY(SeparateLayerAdaptor) {
     Factory(&SeparateLayerAdaptor::factory);
     NCB_PROPERTY(absolute, getAbsolute, setAbsolute);
     NCB_PROPERTY(targetLayer, getTargetLayer, setTargetLayer);
-    NCB_METHOD(c);
+    NCB_METHOD(clear);
+    NCB_METHOD_DIFFER(c, clear);
     RawCallback(TJS_W("assign"), &SeparateLayerAdaptor::assignCompat, 0);
 }
 NCB_REGISTER_SUBCLASS_DELAY(D3DAdaptor) {
@@ -124,6 +125,24 @@ NCB_REGISTER_SUBCLASS_DELAY(D3DAdaptor) {
     NCB_PROPERTY(clearEnabled, getClearEnabled, setClearEnabled);
     NCB_PROPERTY_RO(presentationHold, getPresentationHold);
     NCB_PROPERTY_RO(gpuCapture, getGpuCapture);
+}
+
+// KAG and the D3D wrapper both pass optional frame duration and easing.
+// Keep two-argument calls instantaneous.
+template <class T>
+static tjs_error setTimelineBlendRatioCompat(tTJSVariant *, tjs_int numparams,
+                                             tTJSVariant **param,
+                                             iTJSDispatch2 *objthis) {
+    auto *self = ncbInstanceAdaptor<T>::GetNativeInstance(objthis, true);
+    if(!self)
+        return TJS_E_INVALIDOBJECT;
+    if(numparams < 2 || !param[0] || !param[1])
+        return TJS_E_INVALIDPARAM;
+    const double duration = numparams >= 3 && param[2] ? param[2]->AsReal() : 0.0;
+    const double ease = numparams >= 4 && param[3] ? param[3]->AsReal() : 0.0;
+    self->setTimelineBlendRatio(ttstr(*param[0]), param[1]->AsReal(),
+                                duration, ease);
+    return TJS_S_OK;
 }
 
 NCB_REGISTER_CLASS(Player) {
@@ -209,7 +228,7 @@ NCB_REGISTER_CLASS(Player) {
     NCB_METHOD_RAW_CALLBACK(setDrawAffineTranslateMatrix,
                             &Player::setDrawAffineTranslateMatrixCompat, 0);
     NCB_METHOD(getCameraOffset);
-    NCB_METHOD(setCameraOffset);
+    NCB_METHOD_RAW_CALLBACK(setCameraOffset, &Player::setCameraOffsetCompat, 0);
     NCB_METHOD(modifyRoot);
     NCB_METHOD(debugPrint);
 
@@ -284,7 +303,8 @@ NCB_REGISTER_CLASS(Player) {
     NCB_METHOD(getTimelineTotalFrameCount);
     NCB_METHOD(playTimeline);
     NCB_METHOD(stopTimeline);
-    NCB_METHOD(setTimelineBlendRatio);
+    NCB_METHOD_RAW_CALLBACK(setTimelineBlendRatio,
+                            &setTimelineBlendRatioCompat<Player>, 0);
     NCB_METHOD(getTimelineBlendRatio);
     NCB_METHOD(fadeInTimeline);
     NCB_METHOD(fadeOutTimeline);
@@ -310,6 +330,16 @@ NCB_REGISTER_CLASS(Player) {
 
 NCB_REGISTER_SUBCLASS_DELAY(EmotePlayer) {
     NCB_CONSTRUCTOR((ResourceManager));
+    Variant(TJS_W("TimelinePlayFlagParallel"), (tjs_int)TimelinePlayFlagParallel);
+    Variant(TJS_W("TimelinePlayFlagDifference"), (tjs_int)TimelinePlayFlagDifference);
+    NCB_PROPERTY(tickCount, getTickCount, setTickCount);
+    NCB_METHOD(frameProgress);
+    NCB_METHOD(setCameraOffset);
+    NCB_METHOD(getCameraOffset);
+    NCB_METHOD(getVariableRange);
+    NCB_METHOD(setHairScale);
+    NCB_METHOD(setPartsScale);
+    NCB_METHOD(setBustScale);
 
     // Properties
     NCB_PROPERTY_RO(module, getModule);
@@ -385,7 +415,8 @@ NCB_REGISTER_SUBCLASS_DELAY(EmotePlayer) {
     NCB_METHOD(getTimelinePlaying);
     NCB_METHOD(stopTimeline);
     NCB_METHOD(setTimeline);
-    NCB_METHOD(setTimelineBlendRatio);
+    NCB_METHOD_RAW_CALLBACK(setTimelineBlendRatio,
+                            &setTimelineBlendRatioCompat<EmotePlayer>, 0);
     NCB_METHOD(getTimelineBlendRatio);
     NCB_METHOD(fadeInTimeline);
     NCB_METHOD(fadeOutTimeline);
@@ -431,6 +462,7 @@ class Motion {
 };
 
 NCB_REGISTER_CLASS(Motion) {
+    Method(TJS_W("getD3DAvailable"), &Player::getD3DAvailable);
     // Subclasses (Player registered as top-level class, aliased in PostRegistCallback)
     NCB_SUBCLASS(ResourceManager, ResourceManager);
     NCB_SUBCLASS(EmotePlayer, EmotePlayer);
@@ -657,7 +689,8 @@ NCB_REGISTER_CLASS(D3DEmotePlayer) {
     NCB_METHOD(getTimelinePlaying);
     NCB_METHOD(stopTimeline);
     NCB_METHOD(setTimeline);
-    NCB_METHOD(setTimelineBlendRatio);
+    NCB_METHOD_RAW_CALLBACK(setTimelineBlendRatio,
+                            &setTimelineBlendRatioCompat<D3DEmotePlayer>, 0);
     NCB_METHOD(getTimelineBlendRatio);
     NCB_METHOD(fadeInTimeline);
     NCB_METHOD(fadeOutTimeline);

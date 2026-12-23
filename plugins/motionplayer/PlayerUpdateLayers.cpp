@@ -5144,8 +5144,18 @@ namespace motion {
                         : (insideStencilComposite
                                ? stencilCompositeAncestorIndex
                                : parentNode.visibleAncestorIndex);
-                pending.externalCompositeClipNodeIndex =
-                    stencilCompositeAncestorIndex;
+                if(insideStencilComposite) {
+                    const auto &composite = _runtime->nodes[stencilCompositeAncestorIndex];
+                    // A masked blank is an allocation placeholder. The mask
+                    // layers define the aperture after the child is rendered.
+                    // Keep the composite parent, but do not clip the child's
+                    // pixels to the placeholder quad before applying the mask.
+                    if(composite.stencilCompositeMaskNodeIndices.empty() ||
+                       !isSyntheticMotionBlankSource(composite.interpolatedCache.src)) {
+                        pending.externalCompositeClipNodeIndex =
+                            stencilCompositeAncestorIndex;
+                    }
+                }
             }
             pending.childMotionPath = child->_runtime->activeMotion
                 ? child->_runtime->activeMotion->path

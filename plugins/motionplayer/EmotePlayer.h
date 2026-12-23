@@ -16,11 +16,6 @@ namespace motion {
 
     enum MaskMode { MaskModeStencil = 0, MaskModeAlpha = 1 };
 
-    enum TimelinePlayFlag {
-        TimelinePlayFlagParallel = 1,
-        TimelinePlayFlagSequential = 2
-    };
-
     class EmotePlayer {
     public:
         explicit EmotePlayer(ResourceManager rm);
@@ -98,6 +93,18 @@ namespace motion {
         }
         [[nodiscard]] bool getAllplaying() const {
             return _player.getAllplaying();
+        }
+
+        double getTickCount() const { return _player.getTickCount(); }
+        void setTickCount(double v) { _player.setTickCount(v); }
+        void setCameraOffset(double x, double y) {
+            _player.setCameraOffset(x, y);
+            _modified = true;
+        }
+        tTJSVariant getCameraOffset() { return _player.getCameraOffset(); }
+        void frameProgress(double frames) { progressFrames(frames); }
+        tTJSVariant getVariableRange(ttstr label) {
+            return _player.getEmoteVariableRange(label);
         }
 
         void setModule(tTJSVariant v);
@@ -194,10 +201,11 @@ namespace motion {
         bool getTimelinePlaying(ttstr label);
         void stopTimeline(ttstr label);
 
-        void setTimelineBlendRatio(ttstr label, double ratio);
+        void setTimelineBlendRatio(ttstr label, double ratio,
+                                   double duration = 0.0, double ease = 0.0);
         double getTimelineBlendRatio(ttstr label);
-        void fadeInTimeline(ttstr label, double duration, tjs_int flags);
-        void fadeOutTimeline(ttstr label, double duration, tjs_int flags);
+        void fadeInTimeline(ttstr label, double duration, double ease);
+        void fadeOutTimeline(ttstr label, double duration, double ease);
         tTJSVariant getPlayingTimelineInfoList();
 
         void setTimeline(ttstr label, bool loop);

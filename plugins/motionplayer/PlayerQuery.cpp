@@ -1067,17 +1067,27 @@ namespace motion {
         return false;
     }
 
-    tTJSVariant Player::getVariableRange(ttstr label) {
+    const std::pair<double, double> *Player::findVariableRange(const ttstr &label) {
         ensureMotionLoaded();
-        if(!_runtime->activeMotion) {
-            return {};
-        }
+        if(!_runtime->activeMotion)
+            return nullptr;
+        const auto &ranges = _runtime->activeMotion->variableRanges;
+        const auto it = ranges.find(detail::narrow(label));
+        return it == ranges.end() ? nullptr : &it->second;
+    }
 
-        const auto key = detail::narrow(label);
-        if(const auto it = _runtime->activeMotion->variableRanges.find(key);
-           it != _runtime->activeMotion->variableRanges.end()) {
-            return detail::makeArray(
-                { tTJSVariant(it->second.first), tTJSVariant(it->second.second) });
+    tTJSVariant Player::getVariableRange(ttstr label) {
+        if(const auto *range = findVariableRange(label))
+            return detail::makeArray({ range->first, range->second });
+        return {};
+    }
+
+    tTJSVariant Player::getEmoteVariableRange(ttstr label) {
+        // E-mote scripts read named bounds for voice-driven variables.
+        if(const auto *range = findVariableRange(label)) {
+            return detail::makeDictionary({
+                { "min", range->first }, { "max", range->second },
+            });
         }
         return {};
     }
@@ -1494,7 +1504,8 @@ namespace motion {
         }
     }
 
-    void Player::setTimelineBlendRatio(ttstr label, double ratio) {
+    void Player::setTimelineBlendRatio(ttstr label, double ratio,
+                                       double duration, double ease) {
         ensureMotionLoaded();
         _layersDirty = true;
         if(_runtime->timelines.empty() && _runtime->activeMotion) {
@@ -1512,23 +1523,17 @@ namespace motion {
                     : std::string{},
                 key, state.blendRatio, ratio);
         }
-        state.blendRatio = ratio;
-        // The internal difference-timeline route steps this animator on every
-        // progress call, even when it has no queued transition.  Resetting it
-        // with the zero-valued default object made the next frame overwrite
-        // the just-assigned ratio (normally 1) with 0, permanently muting
-        // waiting_loop while its track clock kept running.
-        state.blendAnimator = {};
-        state.blendAnimator.currentValue = static_cast<float>(ratio);
-        state.blendAnimator.startValue = static_cast<float>(ratio);
-        state.blendAnimator.targetValue = static_cast<float>(ratio);
-        state.blendAutoStop = false;
+        if(duration > 0.0 && !state.playing && _runtime->activeMotion) {
+            playTimeline(label, TimelinePlayFlagParallel | TimelinePlayFlagDifference);
+            setTimelineBlendLike_0x6735AC(key, false, 0.0, 0.0, 0.0);
+        }
+        setTimelineBlendLike_0x6735AC(key, false, ratio, duration, ease);
         invokeNativeBackend(
             "settimelineblendratio",
             { MotionBackendValue::String(key),
               MotionBackendValue::Number(ratio),
-              MotionBackendValue::Number(0.0),
-              MotionBackendValue::Number(0.0),
+              MotionBackendValue::Number(duration),
+              MotionBackendValue::Number(ease),
               MotionBackendValue::Boolean(false) });
     }
 
@@ -1541,31 +1546,35 @@ namespace motion {
         return 1.0;
     }
 
-    void Player::fadeInTimeline(ttstr label, double duration, tjs_int flags) {
+    void Player::fadeInTimeline(ttstr label, double duration, double ease) {
         const auto key = detail::narrow(label);
         const bool alreadyPlaying =
             std::find(_runtime->playingTimelineLabels.begin(),
                       _runtime->playingTimelineLabels.end(),
                       key) != _runtime->playingTimelineLabels.end();
         if(!alreadyPlaying) {
-            playTimeline(label, 3);
+            playTimeline(label, TimelinePlayFlagParallel | TimelinePlayFlagDifference);
             setTimelineBlendLike_0x6735AC(key, false, 0.0, 0.0, 0.0);
         }
-        setTimelineBlendLike_0x6735AC(key, false, 1.0, duration, 0.0);
+        setTimelineBlendLike_0x6735AC(key, false, 1.0, duration, ease);
         invokeNativeBackend(
             "fadeintimeline", { MotionBackendValue::String(key),
                                  MotionBackendValue::Number(duration),
-                                 MotionBackendValue::Number(0.0) });
+                                 MotionBackendValue::Number(ease) });
     }
 
-    void Player::fadeOutTimeline(ttstr label, double duration, tjs_int) {
+    void Player::fadeOutTimeline(ttstr label, double duration, double ease) {
+        if(duration <= 0.0) {
+            stopTimeline(label);
+            return;
+        }
         setTimelineBlendLike_0x6735AC(detail::narrow(label), true, 0.0,
-                                      duration, 0.0);
+                                      duration, ease);
         invokeNativeBackend(
             "fadeouttimeline",
             { MotionBackendValue::String(detail::narrow(label)),
               MotionBackendValue::Number(duration),
-              MotionBackendValue::Number(0.0) });
+              MotionBackendValue::Number(ease) });
     }
 
     tTJSVariant Player::getPlayingTimelineInfoList() {
@@ -2803,6 +2812,29 @@ namespace motion {
             }
         }
         return TJS_S_OK;
+    }
+
+    tjs_error Player::setCameraOffsetCompat(tTJSVariant *, tjs_int numparams,
+                                            tTJSVariant **param,
+                                            iTJSDispatch2 *objthis) {
+        auto *self = ncbInstanceAdaptor<Player>::GetNativeInstance(objthis, true);
+        if(!self)
+            return TJS_E_INVALIDOBJECT;
+        if(numparams >= 2 && param[0] && param[1]) {
+            self->setCameraOffset(param[0]->AsReal(), param[1]->AsReal());
+            return TJS_S_OK;
+        }
+        // Keep the legacy single Point argument accepted by Motion.Player.
+        if(numparams == 1 && param[0] && param[0]->Type() == tvtObject) {
+            auto *point = param[0]->AsObjectNoAddRef();
+            tTJSVariant x, y;
+            if(point && TJS_SUCCEEDED(point->PropGet(0, TJS_W("x"), nullptr, &x, point)) &&
+               TJS_SUCCEEDED(point->PropGet(0, TJS_W("y"), nullptr, &y, point))) {
+                self->setCameraOffset(x.AsReal(), y.AsReal());
+                return TJS_S_OK;
+            }
+        }
+        return TJS_E_INVALIDPARAM;
     }
 
     tjs_error Player::setCoordCompatMethod(tTJSVariant *, tjs_int numparams,

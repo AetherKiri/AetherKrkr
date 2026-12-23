@@ -1810,6 +1810,123 @@ TEST_CASE("resource manager warm cache retains multiple motion modules") {
             firstModule.AsObjectNoAddRef());
 }
 
+TEST_CASE("emoteplayer transfers a pose without replacing the bound clip",
+          "[motion][emote]") {
+    ensurePluginRuntime();
+    motion::EmotePlayer player(motion::ResourceManager{});
+    const auto empty = player.serialize();
+    auto snapshot = std::make_shared<motion::detail::MotionSnapshot>();
+    snapshot->path = "unit/pose.psb";
+    auto &clip = snapshot->clipsByOwnerAndLabel["body"]["standing"];
+    clip.owner = "body";
+    clip.label = "standing";
+    clip.totalFrames = 60;
+    snapshot->variableRanges["mouth"] = {-1.0, 3.5};
+    player.getPlayer().loadFromSnapshot(snapshot);
+    player.setChara(TJS_W("body"));
+    REQUIRE(player.play(TJS_W("standing"), motion::PlayFlagForce));
+    player.unserialize(empty);
+    CHECK(player.getChara() == TJS_W("body"));
+    CHECK(player.getPlayer().getMotion() == TJS_W("standing"));
+
+    const auto range = player.getVariableRange(TJS_W("mouth"));
+    CHECK(getProp(range, TJS_W("min")).AsReal() == -1.0);
+    CHECK(getProp(range, TJS_W("max")).AsReal() == 3.5);
+    CHECK(player.getVariableRange(TJS_W("missing")).Type() == tvtVoid);
+    const auto values = player.getPlayer().getVariableRange(TJS_W("mouth"));
+    CHECK(getIndex(values, 0).AsReal() == -1.0);
+    CHECK(getIndex(values, 1).AsReal() == 3.5);
+}
+
+TEST_CASE("emote difference fades preserve the main timeline and easing",
+          "[motion][emote]") {
+    ensurePluginRuntime();
+    auto snapshot = std::make_shared<motion::detail::MotionSnapshot>();
+    snapshot->path = "unit/blend.psb";
+    snapshot->mainTimelineLabels = {"body"};
+    snapshot->diffTimelineLabels = {"face"};
+    for(const auto *name : {"body", "face"}) {
+        snapshot->timelineTotalFrames[name] = 60.0;
+        auto &control = snapshot->timelineControlByLabel[name];
+        control.loopBegin = 0.0;
+        control.loopEnd = control.lastTime = 60.0;
+    }
+
+    motion::EmotePlayer player(motion::ResourceManager{});
+    player.getPlayer().loadFromSnapshot(snapshot);
+    const ttstr body(TJS_W("body")), face(TJS_W("face"));
+    player.playTimeline(body, 0);
+    player.fadeInTimeline(face, 8.0, 0.5);
+    CHECK(player.getTimelineBlendRatio(face) == 0.0);
+    player.frameProgress(4.0);
+    CHECK(player.getTimelineBlendRatio(face) == Catch::Approx(std::pow(0.5, 1.5)));
+    player.frameProgress(4.0);
+    CHECK(player.getTimelineBlendRatio(face) == 1.0);
+    player.fadeOutTimeline(face, 8.0, -1.0);
+    player.frameProgress(2.0);
+    CHECK(player.getTimelineBlendRatio(face) == Catch::Approx(0.5));
+    player.frameProgress(6.0);
+    CHECK_FALSE(player.isTimelinePlaying(face));
+    player.fadeInTimeline(face, 0.0, 0.0);
+    CHECK(player.isTimelinePlaying(face));
+    CHECK(player.isTimelinePlaying(body));
+    player.setTimelineBlendRatio(face, 0.25);
+    player.frameProgress(58.0);
+    player.setTimelineBlendRatio(face, 0.75, 8.0, 1.0);
+    CHECK(player.getTimelineBlendRatio(face) == 0.25);
+    player.frameProgress(4.0); // Halfway through the blend, across a loop.
+    CHECK(player.getTimelineBlendRatio(face) == Catch::Approx(0.375));
+    player.frameProgress(4.0);
+    CHECK(player.getTimelineBlendRatio(face) == 0.75);
+}
+
+TEST_CASE("motion timelines wrap long advances and stop on an empty loop",
+          "[motion][emote]") {
+    motion::detail::TimelineState loop;
+    loop.totalFrames = 10.0;
+    loop.loopTime = 4.0;
+    REQUIRE(loop.advanceClock(29.5));
+    CHECK(loop.currentTime == 5.5);
+    REQUIRE(loop.advanceClock(4.5));
+    CHECK(loop.currentTime == 4.0);
+
+    auto snapshot = std::make_shared<motion::detail::MotionSnapshot>();
+    snapshot->path = "unit/empty-loop.psb";
+    snapshot->mainTimelineLabels = {"body"};
+    snapshot->timelineTotalFrames["body"] = 10.0;
+    snapshot->timelineLoopTimes["body"] = 10.0;
+    motion::Player player;
+    player.loadFromSnapshot(snapshot);
+    player.playTimeline(TJS_W("body"), 0);
+    REQUIRE(player.getTimelinePlaying(TJS_W("body")));
+    player.frameProgress(12.0);
+    CHECK_FALSE(player.getTimelinePlaying(TJS_W("body")));
+}
+
+TEST_CASE("separate layer clear and disposal invalidate only private targets",
+          "[motion][emote]") {
+    ensurePluginRuntime();
+    const auto owner = motion::detail::makeDictionary({});
+    auto first = motion::detail::makeDictionary({});
+    auto second = motion::detail::makeDictionary({});
+    auto valid = [](const tTJSVariant &object) {
+        auto *dispatch = object.AsObjectNoAddRef();
+        return dispatch->IsValid(0, nullptr, nullptr, dispatch) == TJS_S_TRUE;
+    };
+    {
+        motion::SeparateLayerAdaptor adaptor(owner);
+        adaptor.setPrivateRenderTarget(first);
+        REQUIRE(valid(first));
+        adaptor.clear();
+        CHECK_FALSE(valid(first));
+        CHECK(valid(owner));
+        adaptor.setPrivateRenderTarget(second);
+        CHECK(valid(second));
+    }
+    CHECK_FALSE(valid(second));
+    CHECK(valid(owner));
+}
+
 TEST_CASE("emoteplayer timeline state and todo stubs") {
     setEmoteSeed();
 

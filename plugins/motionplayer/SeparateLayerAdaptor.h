@@ -13,6 +13,7 @@ namespace motion {
     public:
         explicit SeparateLayerAdaptor(tTJSVariant owner = {})
             : _owner(owner), _targetLayer(owner) {}
+        ~SeparateLayerAdaptor();
 
         static tjs_error factory(SeparateLayerAdaptor **result, tjs_int numparams,
                                  tTJSVariant **param, iTJSDispatch2 *objthis) {
@@ -32,11 +33,11 @@ namespace motion {
             return _owner;
         }
 
-        // Aligned to libkrkr2.so SeparateLayerAdaptor_ncb_registerMembers (0x6ABFAC)
-        bool getAbsolute() const { return _absolute; }
-        void setAbsolute(bool v) { _absolute = v; }
-        // Compatibility property only. Rendering remains parented to the
-        // constructor owner, matching krkrsdl3's immutable private child.
+        tjs_int getAbsolute() const { return _absolute; }
+        void setAbsolute(tjs_int v) {
+            _absolute = v;
+            _hasAbsolute = true;
+        }
         tTJSVariant getTargetLayer() const { return _targetLayer; }
         void setTargetLayer(tTJSVariant v) { _targetLayer = v; }
 
@@ -48,17 +49,19 @@ namespace motion {
                        : nullptr;
         }
         void setPrivateRenderTarget(tTJSVariant v);
-        void c();
+        iTJSDispatch2 *ensureRenderTarget(iTJSDispatch2 *fallbackOwner,
+                                          int &canvasWidth, int &canvasHeight);
+        void clear();
         static tjs_error assignCompat(tTJSVariant *result, tjs_int numparams,
                                       tTJSVariant **param,
                                       iTJSDispatch2 *objthis);
 
     private:
         void trackManagedTarget(const tTJSVariant &target);
-        void clearPrivateRenderState();
 
         tTJSVariant _owner;
-        bool _absolute = false;
+        tjs_int _absolute = 0;
+        bool _hasAbsolute = false;
         tTJSVariant _targetLayer;
         tTJSVariant _privateRenderTarget;
         std::vector<tTJSVariant> _managedTargets;

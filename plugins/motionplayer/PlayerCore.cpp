@@ -991,7 +991,7 @@ namespace motion {
                                 LOGGER->info(
                                     "Kiri native motion backend active ({})",
                                     snapshot->path);
-                            } else {
+                            } else if(!error.empty()) {
                                 LOGGER->warn(
                                     "Kiri native motion backend unavailable for {}: {}",
                                     snapshot->path, error);
@@ -1755,17 +1755,28 @@ namespace motion {
     }
 
     void Player::unserialize(tTJSVariant data) {
+        restoreState(data, true);
+    }
+
+    void Player::restoreEmoteState(const tTJSVariant &data) {
+        // E-mote transfers the current pose across model changes. Restoring
+        // the previous (possibly empty) clip here discards the motion just
+        // selected by play() and can draw every part as a separate root.
+        restoreState(data, !_runtime->activeMotion || _motionKey.IsEmpty());
+    }
+
+    void Player::restoreState(const tTJSVariant &data, bool restoreMotion) {
         if(data.Type() != tvtObject || data.AsObjectNoAddRef() == nullptr) {
             return;
         }
 
         tTJSVariant value;
-        if(getObjectProperty(data, TJS_W("chara"), value) &&
+        if(restoreMotion && getObjectProperty(data, TJS_W("chara"), value) &&
            value.Type() != tvtVoid) {
             _chara = value;
         }
 
-        if(getObjectProperty(data, TJS_W("motion"), value) &&
+        if(restoreMotion && getObjectProperty(data, TJS_W("motion"), value) &&
            value.Type() != tvtVoid) {
             _motionKey = value;
             ensureMotionLoaded();
@@ -2609,22 +2620,22 @@ namespace motion {
         // Single-param variant: compat handler does the real work via NCB_METHOD_RAW
     }
 
-    tTJSVariant Player::getCameraOffset() { return _cameraPosition; }
+    tTJSVariant Player::getCameraOffset() {
+        return detail::makeDictionary({
+            { "x", static_cast<double>(_cameraOffsetX) },
+            { "y", static_cast<double>(_cameraOffsetY) },
+        });
+    }
 
-    void Player::setCameraOffset(tTJSVariant offset) {
-        _cameraPosition = offset;
-        // Aligned to libkrkr2.so sub_6D9A38: setCameraOffset(x, y)
-        // Stores as float at Player+144/148. NCB passes a Point with x,y.
-        if(offset.Type() == tvtObject) {
-            auto *obj = offset.AsObjectNoAddRef();
-            if(obj) {
-                tTJSVariant xv, yv;
-                if(obj->PropGet(0, TJS_W("x"), nullptr, &xv, obj) == TJS_S_OK)
-                    _cameraOffsetX = static_cast<float>(xv.AsReal());
-                if(obj->PropGet(0, TJS_W("y"), nullptr, &yv, obj) == TJS_S_OK)
-                    _cameraOffsetY = static_cast<float>(yv.AsReal());
-            }
-        }
+    void Player::setCameraOffset(double x, double y) {
+        const auto offsetX = static_cast<float>(x);
+        const auto offsetY = static_cast<float>(y);
+        if(_cameraOffsetX == offsetX && _cameraOffsetY == offsetY)
+            return;
+        _cameraOffsetX = offsetX;
+        _cameraOffsetY = offsetY;
+        // The offset is applied to prepared geometry, even on a paused frame.
+        _runtime->preparedRenderItemsValid = false;
     }
 
     void Player::modifyRoot(tTJSVariant data) { _project = data; }

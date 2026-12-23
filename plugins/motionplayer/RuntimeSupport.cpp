@@ -1730,24 +1730,7 @@ namespace motion::detail {
             }
 
             state.wasPlaying = true;
-            state.currentTime += dt;
-            if(state.totalFrames <= 0.0) {
-                continue;
-            }
-
-            if(state.currentTime < state.totalFrames) {
-                continue;
-            }
-
-            // Aligned to libkrkr2.so Player_progress_inner (0x6C106C):
-            // loopTime >= 0: wrap using currentTime = currentTime + loopTime - lastTime
-            // loopTime < 0: stop at end
-            if(state.loopTime >= 0.0) {
-                while(state.currentTime >= state.totalFrames) {
-                    state.currentTime = state.currentTime + state.loopTime - state.totalFrames;
-                }
-            } else {
-                state.currentTime = state.totalFrames;
+            if(!state.advanceClock(dt)) {
                 state.playing = false;
                 // Aligned to libkrkr2.so Player_dispatchEvents (0x6C4490):
                 // Queue onSync event when timeline stops (playing→false)
