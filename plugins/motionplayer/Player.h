@@ -59,6 +59,12 @@ namespace motion {
         ShapeTypeQuad = 3
     };
 
+    enum TimelinePlayFlag {
+        TimelinePlayFlagParallel = 1,
+        TimelinePlayFlagDifference = 2,
+        TimelinePlayFlagSequential = TimelinePlayFlagDifference
+    };
+
     enum PlayFlag {
         PlayFlagForce = 1,
         PlayFlagChain = 2,
@@ -284,6 +290,7 @@ namespace motion {
         void initPhysics();
         tTJSVariant serialize();
         void unserialize(tTJSVariant data);
+        void restoreEmoteState(const tTJSVariant &data);
         void setEmoteCoord(double x, double y, double transition = 0.0,
                            double ease = 0.0);
         void setEmoteScale(double scale, double transition = 0.0,
@@ -305,7 +312,10 @@ namespace motion {
                            double transition = 0.0, double ease = 0.0);
         void setDrawAffineTranslateMatrix(tTJSVariant m);
         tTJSVariant getCameraOffset();
-        void setCameraOffset(tTJSVariant offset);
+        void setCameraOffset(double x, double y);
+        static tjs_error setCameraOffsetCompat(tTJSVariant *, tjs_int numparams,
+                                               tTJSVariant **param,
+                                               iTJSDispatch2 *objthis);
         void modifyRoot(tTJSVariant data);
         void debugPrint();
 
@@ -418,6 +428,7 @@ namespace motion {
         double getVariableFrameValueAt(tjs_int idx, tjs_int frameIdx);
         bool getTimelinePlaying(ttstr label);
         tTJSVariant getVariableRange(ttstr label);
+        tTJSVariant getEmoteVariableRange(ttstr label);
         tTJSVariant getVariableFrameList(ttstr label);
         tjs_int countMainTimelines();
         ttstr getMainTimelineLabelAt(tjs_int idx);
@@ -432,10 +443,11 @@ namespace motion {
         tjs_int getTimelineTotalFrameCount(ttstr label);
         void playTimeline(ttstr label, tjs_int flags);
         void stopTimeline(ttstr label);
-        void setTimelineBlendRatio(ttstr label, double ratio);
+        void setTimelineBlendRatio(ttstr label, double ratio,
+                                   double duration = 0.0, double ease = 0.0);
         double getTimelineBlendRatio(ttstr label);
-        void fadeInTimeline(ttstr label, double duration, tjs_int flags);
-        void fadeOutTimeline(ttstr label, double duration, tjs_int flags);
+        void fadeInTimeline(ttstr label, double duration, double ease);
+        void fadeOutTimeline(ttstr label, double duration, double ease);
         tTJSVariant getPlayingTimelineInfoList();
 
         // Selector
@@ -444,7 +456,7 @@ namespace motion {
 
         // Misc
         tTJSVariant getCommandList();
-        bool getD3DAvailable();
+        static bool getD3DAvailable();
         void doAlphaMaskOperation();
         void onFindMotion(ttstr name, int flags = 0);
         bool playMotionLike_0x6B2284(ttstr label, tjs_int flags);
@@ -531,6 +543,8 @@ namespace motion {
         bool assignNativeBackendState(const Player &source);
 
     private:
+        void restoreState(const tTJSVariant &data, bool restoreMotion);
+        const std::pair<double, double> *findVariableRange(const ttstr &label);
         bool ensureMotionLoaded();
         bool invokeNativeBackend(
             const std::string &method,
@@ -566,7 +580,6 @@ namespace motion {
         void applyTimelineControlFrameCrossingLike_0x67CD20(
             const std::unordered_map<std::string, double> &prevTimes);
         void stepTimelineControlAnimatorsLike_0x67D01C(double dt);
-        void stepTimelineBlendAnimatorsLike_0x67D01C(double dt);
         void setTimelineBlendLike_0x6735AC(
             const std::string &label,
             bool autoStop,
@@ -598,10 +611,6 @@ namespace motion {
         bool renderToSeparateLayerAdaptor(iTJSDispatch2 *slaObject);
         bool renderToD3DAdaptor(D3DAdaptor *adaptor);
         bool renderViaSharedD3DAdaptor(iTJSDispatch2 *targetLayerObject);
-        iTJSDispatch2 *resolveSeparateLayerRenderTarget(SeparateLayerAdaptor *sla,
-                                                        iTJSDispatch2 *fallbackOwner,
-                                                        int &canvasWidth,
-                                                        int &canvasHeight);
         bool renderMotionFrameToTarget(iTJSDispatch2 *renderTargetObject,
                                        tjs_int canvasWidth,
                                        tjs_int canvasHeight,

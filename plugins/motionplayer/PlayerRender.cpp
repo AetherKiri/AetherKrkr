@@ -11332,23 +11332,19 @@ namespace motion {
         return gpuBatch.finish();
     }
 
-    iTJSDispatch2 *Player::resolveSeparateLayerRenderTarget(
-        SeparateLayerAdaptor *sla,
+    iTJSDispatch2 *SeparateLayerAdaptor::ensureRenderTarget(
         iTJSDispatch2 *fallbackOwner,
         int &canvasWidth,
         int &canvasHeight) {
         canvasWidth = 0;
         canvasHeight = 0;
-        if(!sla) {
-            return nullptr;
-        }
 
         // krkrsdl3 constructs the adaptor's private Layer with the constructor
         // owner as its parent and never reparents it through a mutable target
         // property.  Keep that invariant here: targetLayer exists only for
         // compatibility with scripts that probe/set it.
         iTJSDispatch2 *ownerLayerObject = nullptr;
-        if(auto *resolved = tryResolveLayerDispatch(sla->getOwnerVariant())) {
+        if(auto *resolved = tryResolveLayerDispatch(getOwnerVariant())) {
             ownerLayerObject = resolved;
         }
         if(!ownerLayerObject) {
@@ -11372,27 +11368,25 @@ namespace motion {
         if(treeOwnerVariant.Type() == tvtObject &&
            treeOwnerVariant.AsObjectNoAddRef()) {
             renderTarget = ensureReusableLayerObjectWithOwnerVariant(
-                sla->privateRenderTargetSlot(),
+                privateRenderTargetSlot(),
                 treeOwnerVariant,
                 ownerLayerObject,
                 static_cast<tTVPLayerType>(ltAlpha),
-                true,
-                sla->getAbsolute());
+                true);
         }
         if(!renderTarget) {
             renderTarget = ensureReusableLayerObject(
-                sla->privateRenderTargetSlot(),
+                privateRenderTargetSlot(),
                 resolveLayerTreeOwnerObject(ownerLayerObject),
                 ownerLayerObject,
                 static_cast<tTVPLayerType>(ltAlpha),
-                true,
-                sla->getAbsolute());
+                true);
         }
         if(!renderTarget) {
             return nullptr;
         }
 
-        sla->setPrivateRenderTarget(tTJSVariant(renderTarget, renderTarget));
+        setPrivateRenderTarget(tTJSVariant(renderTarget, renderTarget));
         if(auto *renderLayer = resolveNativeLayer(renderTarget)) {
             // Match krkrsdl3's SeparateLayerAdaptor: the adaptor surface is
             // a child of the authored owner, but it is always a fresh local
@@ -11413,6 +11407,9 @@ namespace motion {
             renderLayer->SetType(static_cast<tTVPLayerType>(ltAlpha));
             renderLayer->SetHitType(htProvince);
             renderLayer->SetHitThreshold(256);
+            if(_hasAbsolute && renderLayer->GetParent() &&
+               renderLayer->GetAbsoluteOrderIndex() != _absolute)
+                renderLayer->SetAbsoluteOrderIndex(_absolute);
             renderLayer->SetVisible(true);
         }
         return renderTarget;
@@ -12856,8 +12853,7 @@ namespace motion {
         int canvasWidth = 0;
         int canvasHeight = 0;
         iTJSDispatch2 *renderTarget =
-            resolveSeparateLayerRenderTarget(sla, ownerLayer, canvasWidth,
-                                             canvasHeight);
+            sla->ensureRenderTarget(ownerLayer, canvasWidth, canvasHeight);
         if(!renderTarget) {
             detail::logoChainTraceSummary(
                 motionPath, "renderToSeparateLayerAdaptor", _clampedEvalTime,
@@ -12875,7 +12871,7 @@ namespace motion {
             "ownerLayer={} privateTarget={} absolute={} canvas={}x{}",
             static_cast<const void *>(ownerLayer),
             static_cast<const void *>(renderTarget),
-            sla->getAbsolute() ? 1 : 0,
+            sla->getAbsolute(),
             canvasWidth, canvasHeight);
 
         // Kiri's E-mote implementation normally presents through
@@ -13208,24 +13204,6 @@ namespace motion {
         }
     }
 
-    void Player::stepTimelineBlendAnimatorsLike_0x67D01C(double dt) {
-        for(const auto &label : _runtime->playingTimelineLabels) {
-            const auto timelineIt = _runtime->timelines.find(label);
-            if(timelineIt == _runtime->timelines.end()) {
-                continue;
-            }
-
-            auto &state = timelineIt->second;
-            double steppedBlend = state.blendRatio;
-            const bool stillAnimating = stepQueuedAnimatorLike_0x67D01C(
-                state.blendAnimator, dt, steppedBlend);
-            state.blendRatio = steppedBlend;
-            if(stillAnimating) {
-                _emoteDirty = true;
-            }
-        }
-    }
-
     void Player::refreshFixedControllerEvalOutputsLike_0x67D01C() {
         const auto *activeMotion = _runtime->activeMotion.get();
         if(!activeMotion) {
@@ -13448,35 +13426,24 @@ namespace motion {
                 }
             }
 
+            // The blend clock is independent of the authored track. A loop
+            // seek resets the track cursor, but the fade consumes the full
+            // elapsed interval, including any frames before the loop point.
+            bool blendPending = false;
+            if(state.blendAnimator.active || !state.blendAnimator.queue.empty()) {
+                blendPending = stepQueuedAnimatorLike_0x67D01C(
+                    state.blendAnimator, dt, state.blendRatio);
+                _emoteDirty = true;
+            }
+            const bool fadeEnded = state.blendAutoStop && !blendPending;
+
             if(!binding) {
-                state.currentTime += dt;
-                if(state.totalFrames > 0.0 && state.currentTime >= state.totalFrames) {
-                    if(state.loopTime >= 0.0) {
-                        while(state.currentTime >= state.totalFrames) {
-                            state.currentTime =
-                                state.currentTime + state.loopTime -
-                                state.totalFrames;
-                        }
-                    } else {
-                        state.currentTime = state.totalFrames;
-                        state.playing = false;
-                        keepPlaying = false;
-                    }
-                }
+                keepPlaying = state.advanceClock(dt);
             } else {
                 const auto stepInternalRoute =
                     [this, &state, binding](double routeDt) {
                         if((state.flags & 2) == 0 || routeDt <= 0.0) {
                             return;
-                        }
-
-                        double steppedBlend = state.blendRatio;
-                        const bool blendAnimating =
-                            stepQueuedAnimatorLike_0x67D01C(
-                                state.blendAnimator, routeDt, steppedBlend);
-                        state.blendRatio = steppedBlend;
-                        if(blendAnimating) {
-                            _emoteDirty = true;
                         }
 
                         if(state.controlTrackValues.size() < binding->tracks.size()) {
@@ -13522,21 +13489,7 @@ namespace motion {
                         state, *binding, std::max(state.currentTime, 0.0));
                 }
 
-                if(loopBegin < 0.0) {
-                    applyTimelineControlWindowLike_0x669E1C(
-                        state, *binding, state.currentTime + dt, true);
-                    stepInternalRoute(dt);
-
-                    const bool blendAnimatorPending =
-                        state.blendAnimator.active ||
-                        !state.blendAnimator.queue.empty();
-                    if(lastTime <= state.currentTime ||
-                       (state.blendAutoStop && !blendAnimatorPending)) {
-                        state.currentTime = lastTime;
-                        state.playing = false;
-                        keepPlaying = false;
-                    }
-                } else if(loopEnd > loopBegin) {
+                if(loopBegin >= 0.0 && loopEnd > loopBegin) {
                     double remaining = dt;
                     while(remaining > 0.0 &&
                           state.currentTime + remaining >= loopEnd) {
@@ -13550,30 +13503,19 @@ namespace motion {
                     applyTimelineControlWindowLike_0x669E1C(
                         state, *binding, state.currentTime + remaining, true);
                     stepInternalRoute(remaining);
-
-                    const bool blendAnimatorPending =
-                        state.blendAnimator.active ||
-                        !state.blendAnimator.queue.empty();
-                    if(state.blendAutoStop && !blendAnimatorPending) {
-                        state.playing = false;
-                        keepPlaying = false;
-                    }
                 } else {
                     applyTimelineControlWindowLike_0x669E1C(
                         state, *binding, state.currentTime + dt, true);
                     stepInternalRoute(dt);
 
-                    const bool blendAnimatorPending =
-                        state.blendAnimator.active ||
-                        !state.blendAnimator.queue.empty();
-                    if(lastTime <= state.currentTime ||
-                       (state.blendAutoStop && !blendAnimatorPending)) {
+                    if(lastTime <= state.currentTime || fadeEnded) {
                         state.currentTime = lastTime;
-                        state.playing = false;
                         keepPlaying = false;
                     }
                 }
             }
+            keepPlaying = keepPlaying && !fadeEnded;
+            state.playing = keepPlaying;
 
             if(LOGGER && std::getenv("AETHERKIRI_EMOTE_TIMELINE_TRACE")) {
                 const auto beforeBucket = static_cast<long long>(

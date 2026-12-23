@@ -208,6 +208,21 @@ namespace motion::detail {
         std::vector<TimelineControlAnimatorState> controlTrackAnimators;
         TimelineControlAnimatorState blendAnimator;
         bool blendAutoStop = false;
+
+        // Simple timelines without controller tracks advance in frame units.
+        // Return false at the end of a one-shot or an empty loop.
+        bool advanceClock(double frames) {
+            currentTime += frames;
+            if(totalFrames <= 0.0 || currentTime < totalFrames)
+                return true;
+            if(loopTime >= 0.0 && loopTime < totalFrames) {
+                currentTime = loopTime + std::fmod(currentTime - totalFrames,
+                                                  totalFrames - loopTime);
+                return true;
+            }
+            currentTime = totalFrames;
+            return false;
+        }
     };
 
     // Aligned to libkrkr2.so Player_dispatchEvents (0x6C4490):

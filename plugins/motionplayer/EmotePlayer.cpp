@@ -319,7 +319,7 @@ namespace motion {
     tTJSVariant EmotePlayer::serialize() { return _player.serialize(); }
 
     void EmotePlayer::unserialize(tTJSVariant data) {
-        _player.unserialize(data);
+        _player.restoreEmoteState(data);
         _modified = true;
     }
 
@@ -649,8 +649,9 @@ namespace motion {
         _modified = true;
     }
 
-    void EmotePlayer::setTimelineBlendRatio(ttstr label, double ratio) {
-        _player.setTimelineBlendRatio(label, ratio);
+    void EmotePlayer::setTimelineBlendRatio(ttstr label, double ratio,
+                                           double duration, double ease) {
+        _player.setTimelineBlendRatio(label, ratio, duration, ease);
         _modified = true;
     }
 
@@ -659,22 +660,14 @@ namespace motion {
     }
 
     void EmotePlayer::fadeInTimeline(ttstr label, double duration,
-                                     tjs_int flags) {
-        if(duration <= 0.0) {
-            playTimeline(label, flags);
-            return;
-        }
-        _player.fadeInTimeline(label, duration, flags);
+                                     double ease) {
+        _player.fadeInTimeline(label, duration, ease);
         _modified = true;
     }
 
     void EmotePlayer::fadeOutTimeline(ttstr label, double duration,
-                                      tjs_int flags) {
-        if(duration <= 0.0) {
-            stopTimeline(label);
-            return;
-        }
-        _player.fadeOutTimeline(label, duration, flags);
+                                      double ease) {
+        _player.fadeOutTimeline(label, duration, ease);
         _modified = true;
     }
 

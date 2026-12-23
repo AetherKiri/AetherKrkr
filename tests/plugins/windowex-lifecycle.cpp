@@ -24,7 +24,7 @@ public:
         ncbAutoRegister::AllRegist();
     }
     ~WindowExRuntime() {
-        ncbAutoRegister::UnloadModule(TJS_W("windowEx.dll"));
+        TVPUnloadInternalPlugins();
         TVPScriptEngine->Release();
         TVPScriptEngine = previousEngine_;
     }
@@ -66,14 +66,61 @@ TEST_CASE("unloading windowEx restores the engine expression evaluator",
     }
 }
 
+TEST_CASE("startup unlink sweep keeps built-in classes until session teardown",
+          "[plugin][startup][motion]") {
+    WindowExRuntime runtime;
+    runtime.evaluate(TJS_W("Plugins.link('emoteplayer.dll')"));
+    runtime.evaluate(TJS_W("Plugins.link('windowEx.dll')"));
+    const auto adaptor = runtime.evaluate(TJS_W("Motion.SeparateLayerAdaptor"));
+    const auto evaluator = runtime.evaluate(TJS_W("Scripts.eval"));
+    REQUIRE(adaptor.Type() == tvtObject);
+    REQUIRE(TVPRegisteredPlugins.count(TJS_W("motionplayer.dll")) == 1);
+    REQUIRE(TVPRegisteredPlugins.count(TJS_W("emoteplayer.dll")) == 1);
+
+    // KAG startup can enumerate every plug-in after constructing its resource
+    // manager. The first actual player may be created many pages later.
+    runtime.evaluate(TJS_W(
+        "(function() { var list = Plugins.getList();"
+        " for (var i = 0; i < list.count; ++i) Plugins.unlink(list[i]); })()"));
+    CHECK(runtime.evaluate(TJS_W("Plugins.unlink('plugin/MOTIONPLAYER.DLL')")).AsInteger() == 1);
+    CHECK(runtime.evaluate(TJS_W("Motion.SeparateLayerAdaptor")).AsObjectNoAddRef() ==
+          adaptor.AsObjectNoAddRef());
+    CHECK(runtime.evaluate(TJS_W("Scripts.eval")).AsObjectNoAddRef() ==
+          evaluator.AsObjectNoAddRef());
+    CHECK(runtime.evaluate(TJS_W("Motion.EmotePlayer")).Type() == tvtObject);
+    CHECK(runtime.evaluate(TJS_W("Motion.getD3DAvailable()")).AsInteger() == 1);
+    CHECK(runtime.evaluate(TJS_W(
+        "Motion.EmotePlayer.TimelinePlayFlagParallel | "
+        "Motion.EmotePlayer.TimelinePlayFlagDifference")).AsInteger() == 3);
+    CHECK(runtime.evaluate(TJS_W(
+        "(function() {"
+        " var a = new Motion.SeparateLayerAdaptor(global);"
+        " a.absolute = 5001; a.clear(); a.clear();"
+        " var order = a.absolute; invalidate a; return order; })()")).AsInteger() == 5001);
+    CHECK(runtime.evaluate(TJS_W(
+        "(function() {"
+        " var m = new Motion.ResourceManager(global, 1024);"
+        " var p = new Motion.EmotePlayer(m);"
+        " p.setCameraOffset(640, 360); p.tickCount = 1000;"
+        " var pos = p.getCameraOffset();"
+        " var ok = pos.x == 640 && pos.y == 360 && p.tickCount == 1000;"
+        " p.setTimelineBlendRatio('face', 0.25);"
+        " ok = ok && p.getTimelineBlendRatio('face') == 0.25;"
+        " p.setTimelineBlendRatio('face', 0.75, 8, 1);"
+        " ok = ok && p.getTimelineBlendRatio('face') == 0.25;"
+        " invalidate p; invalidate m; return ok; })()")).AsInteger() == 1);
+    runtime.evaluate(TJS_W("Plugins.link('emoteplayer.dll')"));
+    CHECK(runtime.evaluate(TJS_W("Motion.SeparateLayerAdaptor")).AsObjectNoAddRef() ==
+          adaptor.AsObjectNoAddRef());
+
+    TVPUnloadInternalPlugins();
+    CHECK(TVPRegisteredPlugins.empty());
+    CHECK(ttstr(runtime.evaluate(TJS_W("typeof global.Motion"))) == TJS_W("undefined"));
+}
+
 TEST_CASE("script unlink keeps active archive decoding until session teardown",
           "[plugin][startup]") {
     WindowExRuntime runtime;
-    struct FilterCleanup {
-        ~FilterCleanup() {
-            ncbAutoRegister::UnloadModule(TJS_W("xp3filter.dll"));
-        }
-    } cleanup;
     REQUIRE(ncbAutoRegister::LoadModule(TJS_W("xp3filter.dll")));
     TVPSetXP3FilterScript(TJS_W(
         "Storages.setXP3ArchiveExtractionFilter(function(hash, offset, buffer, length) {"

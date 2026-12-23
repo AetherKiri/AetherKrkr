@@ -703,7 +703,12 @@ bool TVPUnloadPlugin(const ttstr &name) {
         return true;
     }
 
-    return ncbAutoRegister::UnloadModule(normalizedShortName);
+    // Plugins.unlink acknowledges built-ins for the lifetime of the TJS VM.
+    // KAG may unlink the entire Plugins.getList() after initialization, while
+    // live objects and later scenes still depend on those classes (for example
+    // emoteplayer's Motion namespace). Only session teardown should unregister
+    // them, in reverse load order.
+    return ncbAutoRegister::HasModule(normalizedShortName);
 }
 //---------------------------------------------------------------------------
 
