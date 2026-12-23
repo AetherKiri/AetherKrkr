@@ -2661,6 +2661,7 @@ const tjs_char *TVPGetOptionalLogPadGuardScript() {
     // k2compat lazily creates that Pad through Win32 modeless dialogs, which
     // the portable message-box plugin cannot provide. Check before touching
     // Pad: even typeof Pad invokes its lazy getter and can abort startup.
+    // Resolve LogWindow first: its lazy getter can define LogWindowPad.
     // Keep the setting and custom log windows intact; this is only the
     // optional k2compat LogWindowPad, not a general script-error recovery.
     return TJS_W(
@@ -2671,8 +2672,8 @@ const tjs_char *TVPGetOptionalLogPadGuardScript() {
         " global.KAGWindow.__aetherKiriOrigInitLogPad = &global.KAGWindow.initLogPad;\n"
         " global.KAGWindow.initLogPad = function(*) {\n"
         "  if (typeof global.Krkr2CompatUtils == 'Object' &&\n"
-        "      typeof global.LogWindowPad == 'Object' &&\n"
         "      typeof global.LogWindow == 'Object' &&\n"
+        "      typeof global.LogWindowPad == 'Object' &&\n"
         "      global.LogWindow === global.LogWindowPad &&\n"
         "      (typeof this.LogWindow == 'undefined' || this.LogWindow === global.LogWindowPad) &&\n"
         "      (typeof global.WIN32Dialog != 'Object' ||\n"
