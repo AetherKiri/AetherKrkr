@@ -487,6 +487,10 @@ namespace motion {
     }
 
     bool Player::getEmoteAnimating() const {
+        if(_emoteCoordState.xTrack || _emoteCoordState.yTrack ||
+           _emoteScaleState.track || _emoteRotState.track) {
+            return true;
+        }
         // libgame.so sub_671378 does not read Player+0x44b (allplaying) and it
         // does not treat a playing timeline as blocking by itself. It first
         // collects the controller tracks owned by active timelines, then skips
@@ -1726,15 +1730,23 @@ namespace motion {
             }));
         }
 
+        // Old saves contain only the sampled transform and the last request's
+        // timing metadata. Only a live track carries a resumable transition.
+        const auto saveTrack = [&](const TransformTrack &track) {
+            return track ? serializeAnimator(*track) : tTJSVariant();
+        };
         const auto base = detail::makeDictionary({
             { "c", detail::makeDictionary({
                   { "x", _emoteCoordState.x },
                   { "y", _emoteCoordState.y },
+                  { "xCtrl", saveTrack(_emoteCoordState.xTrack) },
+                  { "yCtrl", saveTrack(_emoteCoordState.yTrack) },
                   { "transition", _emoteCoordState.transition },
                   { "ease", _emoteCoordState.ease },
               }) },
             { "scale", detail::makeDictionary({
                   { "value", _emoteScaleState.value },
+                  { "ctrl", saveTrack(_emoteScaleState.track) },
                   { "transition", _emoteScaleState.transition },
                   { "ease", _emoteScaleState.ease },
               }) },
@@ -1746,6 +1758,7 @@ namespace motion {
               }) },
             { "r", detail::makeDictionary({
                   { "value", _emoteRotState.value },
+                  { "ctrl", saveTrack(_emoteRotState.track) },
                   { "transition", _emoteRotState.transition },
                   { "ease", _emoteRotState.ease },
               }) },
@@ -2062,6 +2075,15 @@ namespace motion {
         if(getObjectProperty(data, TJS_W("base"), value) &&
            value.Type() == tvtObject) {
             tTJSVariant component;
+            const auto restoreTrack = [&](const tjs_char *key, TransformTrack &track) {
+                track.reset();
+                tTJSVariant saved;
+                if(!getObjectProperty(component, key, saved) || saved.Type() != tvtObject)
+                    return;
+                auto state = std::make_unique<VariableAnimatorState>();
+                restoreVariableAnimator(saved, *state);
+                if(state->active || !state->queue.empty()) track = std::move(state);
+            };
             if(getObjectProperty(value, TJS_W("c"), component) &&
                component.Type() == tvtObject) {
                 readNumber(component, TJS_W("x"), _emoteCoordState.x);
@@ -2069,6 +2091,8 @@ namespace motion {
                 readNumber(component, TJS_W("transition"),
                            _emoteCoordState.transition);
                 readNumber(component, TJS_W("ease"), _emoteCoordState.ease);
+                restoreTrack(TJS_W("xCtrl"), _emoteCoordState.xTrack);
+                restoreTrack(TJS_W("yCtrl"), _emoteCoordState.yTrack);
                 setX(_emoteCoordState.x);
                 setY(_emoteCoordState.y);
             }
@@ -2079,6 +2103,7 @@ namespace motion {
                 readNumber(component, TJS_W("transition"),
                            _emoteScaleState.transition);
                 readNumber(component, TJS_W("ease"), _emoteScaleState.ease);
+                restoreTrack(TJS_W("ctrl"), _emoteScaleState.track);
                 if(LOGGER &&
                    std::getenv("AETHERKIRI_EMOTE_AFFINE_TRACE") &&
                    std::fabs(previousScale - _emoteScaleState.value) > 1e-7) {
@@ -2097,6 +2122,7 @@ namespace motion {
                 readNumber(component, TJS_W("transition"),
                            _emoteRotState.transition);
                 readNumber(component, TJS_W("ease"), _emoteRotState.ease);
+                restoreTrack(TJS_W("ctrl"), _emoteRotState.track);
                 _rotateAngle = _emoteRotState.value;
             }
             if(getObjectProperty(value, TJS_W("color"), component) &&
@@ -2510,16 +2536,18 @@ namespace motion {
         _emoteDirty = true;
     }
 
-    // Aligned to libkrkr2.so D3DEmotePlayer_setCoord (0x5301EC):
-    // store the coord animator payload on Player and keep root x/y in sync.
+    // D3DEmotePlayer and Motion.EmotePlayer share the same root animator.
     void Player::setEmoteCoord(double x, double y, double transition,
                                double ease) {
-        _emoteCoordState.x = x;
-        _emoteCoordState.y = y;
-        _emoteCoordState.transition = transition;
-        _emoteCoordState.ease = ease;
-        setX(x);
-        setY(y);
+        auto &coord = _emoteCoordState;
+        coord.transition = transition;
+        coord.ease = ease;
+        scheduleTransform(coord.xTrack, coord.x, x, transition, ease);
+        scheduleTransform(coord.yTrack, coord.y, y, transition, ease);
+        if(!coord.xTrack) {
+            setX(coord.x);
+            setY(coord.y);
+        }
         invokeNativeBackend(
             "setcoord", { MotionBackendValue::Number(x),
                            MotionBackendValue::Number(y),
@@ -2533,7 +2561,8 @@ namespace motion {
     // scalar plus transition/ease to the inner Player scale animator.
     void Player::setEmoteScale(double scale, double transition, double ease) {
         const double previousScale = _emoteScaleState.value;
-        _emoteScaleState.value = scale;
+        scheduleTransform(_emoteScaleState.track, _emoteScaleState.value,
+                          scale, transition, ease);
         _emoteScaleState.transition = transition;
         _emoteScaleState.ease = ease;
         _emoteDirty = true;
@@ -2558,8 +2587,9 @@ namespace motion {
     // read player+1161, set player+1162=1, then forward rot/transition/ease
     // to the Player rot animator sink.
     void Player::setRotate(double rot, double transition, double ease) {
-        _rotateAngle = rot;
-        _emoteRotState.value = rot;
+        scheduleTransform(_emoteRotState.track, _emoteRotState.value,
+                          rot, transition, ease);
+        _rotateAngle = _emoteRotState.value;
         _emoteRotState.transition = transition;
         _emoteRotState.ease = ease;
         _emoteDirty = true;

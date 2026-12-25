@@ -164,6 +164,7 @@ namespace motion {
         // breathing and physics) keep allplaying true solely so they continue
         // to receive progress ticks.
         bool getEmoteAnimating() const;
+        double getEmoteScale() const { return _emoteScaleState.value; }
 
         void setSyncWaiting(bool v) { _syncWaiting = v; }
         bool getSyncWaiting() const { return _syncWaiting; }
@@ -857,16 +858,24 @@ namespace motion {
         // node evaluation deferred and coalesced instead of rebuilding the
         // complete composed motion tree for each individual setter.
         bool _layersDirty = true;
+        // The wrapper has independent position, scale and rotation tracks.
+        // Keep idle players free of per-component request queues.
+        using TransformTrack = std::unique_ptr<VariableAnimatorState>;
+        void scheduleTransform(TransformTrack &track, double &current,
+                               double target, double duration, double ease);
+        void advanceTransforms(double frames, bool finish = false);
         struct EmoteCoordState {
             double x = 0.0;
             double y = 0.0;
             double transition = 0.0;
             double ease = 0.0;
+            TransformTrack xTrack, yTrack;
         } _emoteCoordState;
         struct EmoteScalarAnimatorState {
             double value = 0.0;
             double transition = 0.0;
             double ease = 0.0;
+            TransformTrack track = nullptr;
         } _emoteRotState;
         EmoteScalarAnimatorState _emoteScaleState{1.0, 0.0, 0.0};
         struct EmoteColorState {

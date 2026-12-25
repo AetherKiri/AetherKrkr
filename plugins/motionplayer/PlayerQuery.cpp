@@ -620,6 +620,7 @@ namespace motion {
 
     void Player::skipToSync() {
         invokeNativeBackend("skip");
+        advanceTransforms(0.0, true);
         _layersDirty = true;
         for(auto &[label, state] : _runtime->timelines) {
             const auto controlIt = _runtime->activeMotion
@@ -724,6 +725,27 @@ namespace motion {
     }
 
     // --- Timeline/variable queries ---
+    void Player::scheduleTransform(TransformTrack &track, double &current,
+                                   double target, double duration, double ease) {
+        // libgame.so 5305CC -> 6646E0. Nonpositive time snaps immediately.
+        // Otherwise start at the displayed value unless queuing is enabled.
+        if(!(duration > 0.0) || !std::isfinite(duration)) {
+            track.reset();
+            current = target;
+            return;
+        }
+        if(!track) {
+            track = std::make_unique<VariableAnimatorState>();
+            track->currentValue = static_cast<float>(current);
+        } else if(!_emoteAnimatorFlag) {
+            track->active = false;
+            track->queue.clear();
+        }
+        track->queue.push_back({static_cast<float>(target),
+                                static_cast<float>(duration),
+                                variableEaseWeightLike_0x671228(ease)});
+    }
+
     void Player::setVariableResolvedWeightLike_0x671228(
         const std::string &key, double value, double transition,
         double easeWeight) {

@@ -2824,7 +2824,10 @@ namespace {
             }
             remaining -= consume;
 
-            if(state.progress >= 1.0f) {
+            // Fractional frame ticks (e.g. 60 half-frames at 120 Hz) can
+            // leave a float a few ulps short and delay the script by a tick.
+            if(state.progress >= 1.0f - 8 * std::numeric_limits<float>::epsilon()) {
+                state.progress = 1.0f;
                 state.currentValue = state.targetValue;
                 state.active = false;
             }
@@ -13909,6 +13912,32 @@ namespace motion {
         }
     }
 
+    void Player::advanceTransforms(double frames, bool finish) {
+        if(!finish && !(frames > 0.0)) return;
+        const auto advance = [frames, finish](TransformTrack &track, double &value) {
+            if(!track) return false;
+            if(finish) {
+                value = track->queue.empty() ? track->targetValue : track->queue.back().value;
+            } else if(stepQueuedAnimatorLike_0x67D01C(*track, frames, value)) {
+                return true;
+            }
+            track.reset();
+            return true;
+        };
+        // Apply the sampled pose to the retained root, never to the native
+        // backend again. Its setter already received the timed request.
+        if(advance(_emoteCoordState.xTrack, _emoteCoordState.x))
+            setX(_emoteCoordState.x);
+        if(advance(_emoteCoordState.yTrack, _emoteCoordState.y))
+            setY(_emoteCoordState.y);
+        if(advance(_emoteScaleState.track, _emoteScaleState.value))
+            _layersDirty = true;
+        if(advance(_emoteRotState.track, _emoteRotState.value)) {
+            _rotateAngle = _emoteRotState.value;
+            _layersDirty = true;
+        }
+    }
+
     void Player::frameProgress(double dt) {
         // Aligned to libkrkr2.so Player_progress_inner (0x6C106C):
         // _speed is a bool flag (play/pause). When false, skip progress entirely.
@@ -13934,6 +13963,7 @@ namespace motion {
         }
         const auto *activeClipBeforeProgress = selectActiveClip();
         const double actualDelta = dt;
+        advanceTransforms(actualDelta);
         _frameLastTime = actualDelta;
         _frameLoopTime += actualDelta;
         _loopTime += actualDelta;

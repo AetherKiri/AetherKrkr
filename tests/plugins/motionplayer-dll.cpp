@@ -2898,6 +2898,142 @@ TEST_CASE("motionplayer skip settles queued selector option transitions") {
     REQUIRE(player.getVariable(TJS_W("arm_up")) == Catch::Approx(0.0));
 }
 
+TEST_CASE("emote hit tests follow the displayed pose through pause and skip",
+          "[motion][emote]") {
+    setEmoteSeed();
+    motion::ResourceManager resources;
+    const auto module = resources.load(motionFixturePath());
+    REQUIRE(module.Type() == tvtObject);
+    motion::D3DEmotePlayer player(resources);
+    player.setModule(module);
+    player.setCoord(20.0, 100.0);
+    player.setCoord(20.0, 140.0, 30.0);
+    REQUIRE(player.getAnimating());
+    REQUIRE(player.contains(20.0, 100.0));
+    player.progress(15.0);
+    CHECK_FALSE(player.contains(20.0, 119.0));
+    CHECK(player.contains(20.0, 120.0));
+    player.getPlayer().setSpeed(false);
+    player.progress(30.0);
+    CHECK(player.contains(20.0, 120.0));
+    CHECK(player.getAnimating());
+    player.getPlayer().setSpeed(true);
+    player.skip();
+    CHECK_FALSE(player.getAnimating());
+    CHECK_FALSE(player.contains(20.0, 139.0));
+    CHECK(player.contains(20.0, 140.0));
+
+    motion::EmotePlayer milliseconds(resources);
+    milliseconds.setModule(module);
+    milliseconds.setCoord(20.0, 100.0);
+    milliseconds.setCoord(20.0, 140.0, 30.0);
+    milliseconds.progress(250.0);
+    CHECK(milliseconds.getPlayer().getY() == Catch::Approx(120.0));
+    milliseconds.progress(250.0);
+    CHECK(milliseconds.getPlayer().getY() == Catch::Approx(140.0));
+    CHECK_FALSE(milliseconds.getAnimating());
+}
+
+TEST_CASE("emote advances root transforms in animation frames", "[motion][emote]") {
+    ensurePluginRuntime();
+    motion::Player player;
+    auto snapshot = std::make_shared<motion::detail::MotionSnapshot>();
+    snapshot->path = "unit/root-transform.psb";
+    player.loadFromSnapshot(snapshot);
+    player.setEmoteCoord(20.0, 80.0);
+    auto checkPosition = [&](double x, double y) {
+        CHECK(player.getX() == Catch::Approx(x).margin(0.0001));
+        CHECK(player.getY() == Catch::Approx(y).margin(0.0001));
+    };
+    REQUIRE_FALSE(player.getEmoteAnimating());
+
+    SECTION("signed easing shares the body controller clock at 30, 60 and 120 Hz") {
+        for(const double dt : {2.0, 1.0, 0.5}) {
+            player.setEmoteCoord(20.0, 80.0);
+            player.setEmoteCoord(20.0, 116.0, 30.0, -2.0);
+            REQUIRE(player.getEmoteAnimating());
+            player.frameProgress(0.0);
+            checkPosition(20.0, 80.0);
+            for(double elapsed = dt; elapsed < 30.0; elapsed += dt) {
+                player.frameProgress(dt);
+                checkPosition(20.0, 80.0 + 36.0 * std::cbrt(elapsed / 30.0));
+                CHECK(player.getEmoteAnimating());
+            }
+            player.frameProgress(dt);
+            checkPosition(20.0, 116.0);
+            CHECK_FALSE(player.getEmoteAnimating());
+        }
+    }
+
+    SECTION("retarget from the displayed point, then cancel immediately") {
+        player.setEmoteCoord(100.0, 120.0, 8.0, 1.0);
+        player.frameProgress(4.0);
+        checkPosition(40.0, 90.0);
+        player.setEmoteCoord(0.0, 50.0, 4.0);
+        player.frameProgress(1.0);
+        checkPosition(30.0, 80.0);
+        player.setEmoteCoord(9.0, 17.0);
+        player.frameProgress(20.0);
+        checkPosition(9.0, 17.0);
+        CHECK_FALSE(player.getEmoteAnimating());
+    }
+
+    SECTION("a partial move and its queue survive a save and skip to the last target") {
+        player.enableEmoteAnimatorQueuing();
+        player.setEmoteCoord(60.0, 120.0, 8.0);
+        player.setEmoteCoord(20.0, 40.0, 8.0);
+        player.frameProgress(2.0);
+        checkPosition(30.0, 90.0);
+        auto mid = player.serialize();
+        player.skipToSync();
+        checkPosition(20.0, 40.0);
+        CHECK_FALSE(player.getEmoteAnimating());
+        player.unserialize(mid);
+        checkPosition(30.0, 90.0);
+        player.frameProgress(8.0);
+        checkPosition(50.0, 100.0);
+        player.frameProgress(6.0);
+        checkPosition(20.0, 40.0);
+        CHECK_FALSE(player.getEmoteAnimating());
+    }
+
+    SECTION("a legacy save holds an already settled target even with timing metadata") {
+        player.setEmoteCoord(20.0, 100.0, 30.0);
+        player.unserialize(motion::detail::makeDictionary({
+            {"base", motion::detail::makeDictionary({
+                {"c", motion::detail::makeDictionary({
+                    {"x", 15.0}, {"y", 55.0}, {"transition", 30.0}, {"ease", -2.0}
+                })}
+            })}
+        }));
+        player.frameProgress(1.0);
+        checkPosition(15.0, 55.0);
+        CHECK_FALSE(player.getEmoteAnimating());
+    }
+
+    SECTION("scale and rotation have independent durations") {
+        player.setEmoteScale(0.5, 8.0);
+        player.setRotate(0.8, 4.0);
+        player.frameProgress(2.0);
+        auto mid = player.serialize();
+        const auto base = getProp(mid, TJS_W("base"));
+        CHECK(getProp(getProp(base, TJS_W("scale")), TJS_W("value")).AsReal()
+              == Catch::Approx(0.875));
+        CHECK(getProp(getProp(base, TJS_W("r")), TJS_W("value")).AsReal()
+              == Catch::Approx(0.4));
+        player.skipToSync();
+        CHECK_FALSE(player.getEmoteAnimating());
+        player.unserialize(mid);
+        player.frameProgress(2.0);
+        CHECK(player.getEmoteAnimating());
+        CHECK(player.getEmoteScale() == Catch::Approx(0.75));
+        player.frameProgress(4.0);
+        CHECK(player.getEmoteScale() == Catch::Approx(0.5));
+        CHECK_FALSE(player.getEmoteAnimating());
+        checkPosition(20.0, 80.0);
+    }
+}
+
 TEST_CASE("emote assigns each pose fade to one controller", "[motion][emote]") {
     ensurePluginRuntime();
     auto snapshot = std::make_shared<motion::detail::MotionSnapshot>();
