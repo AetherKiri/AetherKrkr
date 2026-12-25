@@ -1633,8 +1633,11 @@ struct Scripts {
     // Scripts.eval オーバーライド
     static tjs_error eval(tTJSVariant *r, tjs_int n, tTJSVariant **p,
                           iTJSDispatch2 *objthis) {
+        if(evalOrig.Type() != tvtObject || !evalOrig.AsObjectNoAddRef())
+            return TJS_E_INVALIDOBJECT;
         if(outputErrorLogOnEval)
-            return evalOrig->FuncCall(0, nullptr, nullptr, r, n, p, objthis);
+            return evalOrig.AsObjectClosureNoAddRef().FuncCall(
+                0, nullptr, nullptr, r, n, p, objthis);
 
         if(n < 1)
             return TJS_E_BADPARAMCOUNT;
@@ -1651,7 +1654,7 @@ struct Scripts {
 
     // 元の Scripts.eval を保存・上書き・復帰
     static void Regist() {
-        if(evalOrig)
+        if(evalOrig.Type() != tvtVoid)
             return;
         iTJSDispatch2 *global = TVPGetScriptDispatch();
         if(!global)
@@ -1677,18 +1680,20 @@ struct Scripts {
         const auto set_status = dispatch->PropSet(
             TJS_MEMBERENSURE | TJS_STATICMEMBER,
             TJS_W("eval"), nullptr, &wrapper, dispatch);
-        if(TJS_SUCCEEDED(set_status))
-            evalOrig = var.AsObject();
+        if(TJS_SUCCEEDED(set_status)) {
+            // Keep the bound receiver of a host-supplied evaluator intact.
+            evalOrig = var;
+            outputErrorLogOnEval = true;
+        }
     }
 
     static void UnRegist() {
-        if(!evalOrig)
+        if(evalOrig.Type() == tvtVoid)
             return;
         // Restore the engine method before releasing our saved reference, so a
         // script can unload windowEx and continue evaluating KAG tags.
         tTJSVariant original(evalOrig);
-        evalOrig->Release();
-        evalOrig = nullptr;
+        evalOrig.Clear();
         iTJSDispatch2 *global = TVPGetScriptDispatch();
         if(!global)
             return;
@@ -1704,10 +1709,10 @@ struct Scripts {
         }
     }
 
-    static iTJSDispatch2 *evalOrig;
+    static tTJSVariant evalOrig;
 };
 
-iTJSDispatch2 *Scripts::evalOrig = nullptr; // Scripts.evalの元のオブジェクト
+tTJSVariant Scripts::evalOrig; // Scripts.evalの元のオブジェクト
 bool Scripts::outputErrorLogOnEval = true; // 切り替えフラグ
 
 // Scriptsに関数を追加

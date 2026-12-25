@@ -1,48 +1,10 @@
 
 #include "ncbind.hpp"
-#include "ConfigManager/LocaleConfigManager.h"
-#include "Platform.h"
-#include "tjsInterCodeGen.h"
-#include "tjsNative.h"
-
-#include <vector>
+#include "SystemIntf.h"
 
 #define NCB_MODULE_NAME TJS_W("win32dialog.dll")
 
 namespace {
-
-bool IsPropertyObject(iTJSDispatch2 *object) {
-    if(!object)
-        return false;
-    if(object->IsInstanceOf(0, nullptr, nullptr, TJS_W("Property"), object) ==
-       TJS_S_TRUE)
-        return true;
-    if(auto *ctx = dynamic_cast<tTJSInterCodeContext *>(object)) {
-        const auto type = ctx->GetContextType();
-        return type == ctProperty || type == ctPropertyGetter ||
-               type == ctPropertySetter;
-    }
-    return dynamic_cast<tTJSNativeClassProperty *>(object) != nullptr;
-}
-
-tjs_error WIN32DialogInputBox(tTJSVariant *result, tjs_int numparams,
-                              tTJSVariant **param, iTJSDispatch2 *) {
-    if(numparams < 3)
-        return TJS_E_BADPARAMCOUNT;
-    ttstr value = *param[2];
-    ttstr caption = *param[0], prompt = *param[1];
-    std::vector<ttstr> btns;
-    btns.emplace_back(LocaleConfigManager::GetInstance()->GetText("msgbox_ok"));
-    btns.emplace_back(LocaleConfigManager::GetInstance()->GetText("cancel"));
-    const int ret = TVPShowSimpleInputBox(value, caption, prompt, btns);
-    if(result) {
-        if(ret == 0)
-            *result = value;
-        else
-            result->Clear();
-    }
-    return TJS_S_OK;
-}
 
 void AttachWIN32DialogInputBox() {
     iTJSDispatch2 *global = TVPGetScriptDispatch();
@@ -55,31 +17,24 @@ void AttachWIN32DialogInputBox() {
         TJS_IGNOREPROP, TJS_W("System"), nullptr, &systemVar, global);
     global->Release();
     if(TJS_FAILED(dialogStatus) || dialogVar.Type() != tvtObject ||
-       !dialogVar.AsObjectNoAddRef() || TJS_FAILED(systemStatus) ||
-       systemVar.Type() != tvtObject || !systemVar.AsObjectNoAddRef())
+       !dialogVar.AsObjectNoAddRef())
         return;
 
     iTJSDispatch2 *dialog = dialogVar.AsObjectNoAddRef();
-    iTJSDispatch2 *system = systemVar.AsObjectNoAddRef();
+    iTJSDispatch2 *system = TJS_SUCCEEDED(systemStatus) && systemVar.Type() == tvtObject
+        ? systemVar.AsObjectNoAddRef() : nullptr;
     tTJSVariant inputVar;
-    // Read with TJS_IGNOREPROP so a pre-installed lazy K2Compat property on
-    // System.inputString is never executed while loading win32dialog.dll.
-    if(TJS_FAILED(system->PropGet(TJS_IGNOREPROP, TJS_W("inputString"),
-                                  nullptr, &inputVar, system)) ||
-       inputVar.Type() != tvtObject || !inputVar.AsObjectNoAddRef())
-        return;
-
-    if(IsPropertyObject(inputVar.AsObjectNoAddRef())) {
-        iTJSDispatch2 *fallback = TJSCreateNativeClassMethod(&WIN32DialogInputBox);
-        if(!fallback)
-            return;
-        tTJSVariant fallbackVar(fallback);
+    // Preserve concrete callbacks. K2Compat can install a lazy property
+    // instead, and even "typeof System.inputString" would run its getter.
+    if(!system || TJS_FAILED(system->PropGet(TJS_IGNOREPROP, TJS_W("inputString"),
+                                             nullptr, &inputVar, system)) ||
+       inputVar.Type() != tvtObject || !inputVar.AsObjectNoAddRef() ||
+       inputVar.AsObjectNoAddRef()->IsInstanceOf(
+           0, nullptr, nullptr, TJS_W("Function"), nullptr) != TJS_S_TRUE) {
+        auto *fallback = TJSCreateNativeClassMethod(tTJSNC_System::InputString);
+        inputVar = tTJSVariant(fallback);
         fallback->Release();
-        dialog->PropSet(TJS_MEMBERENSURE | TJS_IGNOREPROP, TJS_W("inputBox"),
-                        nullptr, &fallbackVar, dialog);
-        return;
     }
-
     dialog->PropSet(TJS_MEMBERENSURE | TJS_IGNOREPROP, TJS_W("inputBox"),
                     nullptr, &inputVar, dialog);
 }
