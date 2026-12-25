@@ -1,12 +1,95 @@
 
 #include "ncbind.hpp"
+#include "ConfigManager/LocaleConfigManager.h"
+#include "Platform.h"
+#include "tjsInterCodeGen.h"
+#include "tjsNative.h"
+
+#include <vector>
 
 #define NCB_MODULE_NAME TJS_W("win32dialog.dll")
 
+namespace {
+
+bool IsPropertyObject(iTJSDispatch2 *object) {
+    if(!object)
+        return false;
+    if(object->IsInstanceOf(0, nullptr, nullptr, TJS_W("Property"), object) ==
+       TJS_S_TRUE)
+        return true;
+    if(auto *ctx = dynamic_cast<tTJSInterCodeContext *>(object)) {
+        const auto type = ctx->GetContextType();
+        return type == ctProperty || type == ctPropertyGetter ||
+               type == ctPropertySetter;
+    }
+    return dynamic_cast<tTJSNativeClassProperty *>(object) != nullptr;
+}
+
+tjs_error WIN32DialogInputBox(tTJSVariant *result, tjs_int numparams,
+                              tTJSVariant **param, iTJSDispatch2 *) {
+    if(numparams < 3)
+        return TJS_E_BADPARAMCOUNT;
+    ttstr value = *param[2];
+    ttstr caption = *param[0], prompt = *param[1];
+    std::vector<ttstr> btns;
+    btns.emplace_back(LocaleConfigManager::GetInstance()->GetText("msgbox_ok"));
+    btns.emplace_back(LocaleConfigManager::GetInstance()->GetText("cancel"));
+    const int ret = TVPShowSimpleInputBox(value, caption, prompt, btns);
+    if(result) {
+        if(ret == 0)
+            *result = value;
+        else
+            result->Clear();
+    }
+    return TJS_S_OK;
+}
+
+void AttachWIN32DialogInputBox() {
+    iTJSDispatch2 *global = TVPGetScriptDispatch();
+    if(!global)
+        return;
+    tTJSVariant dialogVar, systemVar;
+    const tjs_error dialogStatus = global->PropGet(
+        TJS_IGNOREPROP, TJS_W("WIN32Dialog"), nullptr, &dialogVar, global);
+    const tjs_error systemStatus = global->PropGet(
+        TJS_IGNOREPROP, TJS_W("System"), nullptr, &systemVar, global);
+    global->Release();
+    if(TJS_FAILED(dialogStatus) || dialogVar.Type() != tvtObject ||
+       !dialogVar.AsObjectNoAddRef() || TJS_FAILED(systemStatus) ||
+       systemVar.Type() != tvtObject || !systemVar.AsObjectNoAddRef())
+        return;
+
+    iTJSDispatch2 *dialog = dialogVar.AsObjectNoAddRef();
+    iTJSDispatch2 *system = systemVar.AsObjectNoAddRef();
+    tTJSVariant inputVar;
+    // Read with TJS_IGNOREPROP so a pre-installed lazy K2Compat property on
+    // System.inputString is never executed while loading win32dialog.dll.
+    if(TJS_FAILED(system->PropGet(TJS_IGNOREPROP, TJS_W("inputString"),
+                                  nullptr, &inputVar, system)) ||
+       inputVar.Type() != tvtObject || !inputVar.AsObjectNoAddRef())
+        return;
+
+    if(IsPropertyObject(inputVar.AsObjectNoAddRef())) {
+        iTJSDispatch2 *fallback = TJSCreateNativeClassMethod(&WIN32DialogInputBox);
+        if(!fallback)
+            return;
+        tTJSVariant fallbackVar(fallback);
+        fallback->Release();
+        dialog->PropSet(TJS_MEMBERENSURE | TJS_IGNOREPROP, TJS_W("inputBox"),
+                        nullptr, &fallbackVar, dialog);
+        return;
+    }
+
+    dialog->PropSet(TJS_MEMBERENSURE | TJS_IGNOREPROP, TJS_W("inputBox"),
+                    nullptr, &inputVar, dialog);
+}
+
+} // namespace
+
 static void InitPlugin_WIN32Dialog() {
     TVPExecuteScript(TJS_W(
-        // K2Compat replaces System.inputString after loading this module.
-        // Keep the original callable to avoid re-entering the wrapper.
+        // K2Compat may replace System.inputString before or after loading this
+        // module; inputBox is attached without invoking property getters below.
         R"tjs(
 class WIN32DialogHeader {
     var title = "", cx = 0, cy = 0, dlgItems = 0;
@@ -115,8 +198,6 @@ class WIN32Dialog {
 WIN32Dialog.Header = WIN32DialogHeader;
 WIN32Dialog.Items = WIN32DialogItem;
 WIN32Dialog.supportsModeless = false;
-if(typeof global.System == "Object" && typeof System.inputString == "Object")
-    WIN32Dialog.inputBox = &System.inputString;
 WIN32Dialog.BUTTON = 0x80;
 WIN32Dialog.EDIT = 0x81;
 WIN32Dialog.STATIC = 0x82;
@@ -197,6 +278,7 @@ WIN32Dialog.IDNO = 7;
 WIN32Dialog.IDTRYAGAIN = 10;
 WIN32Dialog.IDCONTINUE = 11;
 )tjs"));
+    AttachWIN32DialogInputBox();
 }
 
 NCB_PRE_REGIST_CALLBACK(InitPlugin_WIN32Dialog);

@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "ScriptMgnIntf.h"
 #include "BinaryStream.h"
@@ -155,10 +156,21 @@ TEST_CASE("restored KAG logging does not require a native Win32 debug pad",
         "var savedSettings=%[logMode:1];"
         "class WIN32Dialog {}"
         "class Krkr2CompatUtils {}"
-        "class LogWindowPad {}"
-        "var LogWindow=LogWindowPad;"
         "property Pad { getter { global.padRequests++; return WIN32Dialog.Header; } }"
     ));
+    const bool lazyLogWindow = GENERATE(false, true);
+    CAPTURE(lazyLogWindow);
+    if(lazyLogWindow) {
+        TVPScriptEngine->ExecScript(TJS_W(
+            "class DeferredPad {}"
+            "property LogWindow { getter {"
+            " &global.LogWindowPad=DeferredPad; return DeferredPad;"
+            "} }"));
+        REQUIRE(fixture.value(TJS_W("typeof global.LogWindowPad=='undefined'")) == 1);
+    } else {
+        TVPScriptEngine->ExecScript(TJS_W(
+            "class LogWindowPad {} var LogWindow=LogWindowPad;"));
+    }
     const auto *framework = TJS_W(
         "class KAGWindow {"
         " var logMode=0, logPad=void;"
