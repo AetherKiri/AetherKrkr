@@ -18,9 +18,11 @@ namespace PSB {
     void registerRootResources(const std::vector<ttstr> &containers,
                                const std::shared_ptr<const PSBDictionary> &root);
 
+    using ResourceList = std::vector<std::unique_ptr<IResourceMetadata>>;
     void registerRootResources(const ttstr &container, const PSBFile &file);
     void registerRootResources(const std::vector<ttstr> &containers,
-                               const PSBFile &file);
+                               const PSBFile &file,
+                               const ResourceList *prepared = nullptr);
 
     // Lazy motion loading already registers the generic PSB object/resource
     // tree in PSBMedia.  This narrow hook adds only the authored slice-set

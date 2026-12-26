@@ -14,6 +14,7 @@
 #include "RectItf.h"
 #include "TextTransform.h"
 #include "textrender_timing.h"
+#include "textrender_layout.h"
 #include "tvpfontstruc.h"
 #include "WindowIntf.h"
 #if defined(KRKR_ENABLE_GPU_BRIDGE)
@@ -246,6 +247,7 @@ struct TextRenderOptions {
   tjs_ustring end{u"\u300d\u300f\uff09\u2019\u201d\u3015\uff3d\uff5d\u3009\u300b"};
   bool ignoreDelay = false;
   bool widthTimeScale = false;
+  bool wordBreak = true;
 
   void deserialize(tTJSVariant t) {
     auto dict = t.AsObjectNoAddRef();
@@ -278,6 +280,12 @@ struct TextRenderOptions {
       }
     }
     {
+      int value = wordBreak ? 1 : 0;
+      if (textRenderReadIntPropAliases(
+              dict, {TJS_W("word_break"), TJS_W("wordBreak")}, value))
+        wordBreak = value != 0;
+    }
+    {
       int value = widthTimeScale ? 1 : 0;
       if (textRenderReadIntPropAliases(
               dict,
@@ -304,6 +312,7 @@ struct CharacterInfo {
   int edgeExtent = 0;
   int edgeEmphasis = 0;
   std::optional<RgbColor> shadow = std::nullopt;
+  tjs_ustring link;
   tjs_ustring text;
   double delay = 0.0;
 
@@ -312,6 +321,7 @@ struct CharacterInfo {
     setprop(dict, bold);
     setprop(dict, italic);
     setprop(dict, graph);
+    { tTJSVariant v(link.c_str()); dict->PropSet(TJS_MEMBERENSURE, TJS_W("link"), nullptr, &v, dict); }
     setprop(dict, vertical);
     setprop(dict, x);
     setprop(dict, y);
@@ -666,7 +676,20 @@ EdgeShadowDrawTextCompat(tTJSVariant *result, tjs_int numparams,
   const tjs_int requestedY = y;
   if (isNameLayerTextCall) {
     try {
-      layer->GetFontGlyphDrawRect(ttstr(*param[textIndex]), glyphBounds);
+      const ttstr text(*param[textIndex]);
+      if (param[3] && param[3]->Type() == tvtObject) {
+        auto *rect = param[3]->AsObjectNoAddRef();
+        int width = 0, height = 0, halign = -1, valign = -1;
+        textRenderTryIntObjectProp(rect, TJS_W("x"), x);
+        textRenderTryIntObjectProp(rect, TJS_W("y"), y);
+        textRenderTryIntObjectProp(rect, TJS_W("w"), width);
+        textRenderTryIntObjectProp(rect, TJS_W("h"), height);
+        textRenderTryIntObjectProp(rect, TJS_W("halign"), halign);
+        textRenderTryIntObjectProp(rect, TJS_W("valign"), valign);
+        x = krkr::textrender::AlignedOrigin(x, width, layer->GetTextWidth(text), halign);
+        y = krkr::textrender::AlignedOrigin(y, height, layer->GetTextHeight(text), valign);
+      }
+      layer->GetFontGlyphDrawRect(text, glyphBounds);
       y = krkr::font::ClampTextOriginToClipTop(
           y, glyphBounds.top, edgeWidth, layer->GetClipTop());
       haveGlyphBounds = true;
@@ -732,6 +755,16 @@ public:
   void done();
   void newline();
 
+  tTJSVariant getLinkNames() { applyAlignment(); return m_links.names(); }
+  tTJSVariant getLinkRects(int index) { applyAlignment(); return m_links.rects(index); }
+  bool isLinkContains(int index, int x, int y) {
+    applyAlignment();
+    return m_links.contains(index, x, y);
+  }
+  int getLinkOfPosition(int x, int y) {
+    applyAlignment();
+    return m_links.at(x, y);
+  }
   tTJSVariant getKeyWait();
   double get_renderDelay() const;
   int calcShowCount(int elapsed);
@@ -838,6 +871,9 @@ private:
   size_t m_sameKeyWaitIndex = 0;
   bool m_sameTiming = false;
 
+  tjs_ustring m_link;
+  tjs_ustring m_resolvedFace;
+  krkr::textrender::Links m_links;
   TextRenderOptions m_options{};
   TextRenderState m_default{};
   TextRenderState m_state{};
@@ -850,7 +886,7 @@ private:
   void pushCharacter(tjs_char ch);
   void pushGraphicalCharacter(const tjs_ustring &graph);
   void performLinebreak();
-  void flush(bool force = false);
+  void flush();
   void applyFont();
   void applyAlignment();
   double getRequestedFontScale() const;
@@ -986,7 +1022,8 @@ void TextRenderBase::applyFont() {
   font.Flags = static_cast<tjs_uint32>(
       (m_state.bold ? TVP_TF_BOLD : 0) | (m_state.italic ? TVP_TF_ITALIC : 0));
   font.Angle = 0;
-  font.Face = ttstr(m_state.face.c_str());
+  m_resolvedFace = krkr::textrender::ResolveFace(m_state.face);
+  font.Face = ttstr(m_resolvedFace.c_str());
   m_rasterizer->ApplyFont(font);
   m_cachedAscentHeight = m_rasterizer->GetAscentHeight();
 }
@@ -1139,6 +1176,8 @@ bool TextRenderBase::render(tTJSString text, int autoIndent, int diff, int all,
     m_currentDelay = 0.0;
   }
 
+  // A script can change the face or its alias between render calls.
+  m_fontDirty = true;
   m_autoIndent = autoIndent;
   m_sameTiming = same;
   m_sameKeyWaitIndex = 0;
@@ -1181,6 +1220,14 @@ bool TextRenderBase::render(tTJSString text, int autoIndent, int diff, int all,
         TVPThrowExceptionMessage(TJS_W("TextRenderBase: parse error after %%"));
 
       switch (ch) {
+      case 'l': {
+        tjs_ustring name;
+        while (readchar(text, i, ch) && ch != ';') name += ch;
+        if (ch != ';')
+          TVPThrowExceptionMessage(TJS_W("TextRenderBase: unterminated link"));
+        m_link = std::move(name);
+        break;
+      }
       case 'f': {
         tjs_ustring fontname;
         while (true) {
@@ -1326,6 +1373,11 @@ bool TextRenderBase::render(tTJSString text, int autoIndent, int diff, int all,
       break;
     }
     case '#': {
+      if (i + 1 < len && text[i + 1] == ';') {
+        ++i;
+        m_state.chColor = m_default.chColor;
+        break;
+      }
       RgbColor colour = 0x00;
       while (true) {
         if (!readchar(text, i, ch))
@@ -1384,7 +1436,9 @@ bool TextRenderBase::render(tTJSString text, int autoIndent, int diff, int all,
 void TextRenderBase::performLinebreak() {
   m_x = m_indent;
   m_isBeginningOfLine = true;
-  m_y += getAscentHeight() + getEffectiveLineSpacing();
+  const int lineHeight = m_state.lineSize > 0 ? m_state.lineSize
+                                            : getEffectiveFontHeight();
+  m_y += lineHeight + getEffectiveLineSpacing();
 }
 
 void TextRenderBase::pushGraphicalCharacter(const tjs_ustring &) {
@@ -1402,7 +1456,11 @@ void TextRenderBase::pushCharacter(tjs_char ch) {
   else if (isFollowingChar) current = kTextRenderModeFollowing;
   else current = kTextRenderModeNormal;
 
-  if (m_mode == kTextRenderModeFollowing || m_mode != kTextRenderModeLeading) {
+  // word_break=0 keeps a Latin word (including contractions) together.
+  const bool joinWord = !m_options.wordBreak && !m_buffer.empty() &&
+      krkr::textrender::IsWordCharacter(m_buffer.back().text.front()) &&
+      krkr::textrender::IsWordCharacter(ch);
+  if (m_mode != kTextRenderModeLeading && !joinWord) {
     flush();
   }
 
@@ -1416,7 +1474,8 @@ void TextRenderBase::pushCharacter(tjs_char ch) {
   info.italic = m_state.italic;
   info.graph = false;
   info.vertical = false;
-  info.face = m_state.face;
+  info.face = m_resolvedFace;
+  info.link = m_link;
   info.x = 0;
   info.y = 0;
   info.cw = advance_width;
@@ -1457,31 +1516,28 @@ void TextRenderBase::pushCharacter(tjs_char ch) {
   m_isBeginningOfLine = false;
 }
 
-void TextRenderBase::flush(bool force) {
+void TextRenderBase::flush() {
   if (m_buffer.empty()) return;
 
-  auto x = m_x;
-  for (auto &ch : m_buffer) {
-    auto advance_width = ch.cw;
-    auto new_x = advance_width + x + m_state.pitch;
-
-    if (m_boxWidth < new_x) {
-      if (force) {
+  // Move the buffered run as a unit. Only a run wider than a fresh line
+  // needs to be split, and even then the first glyph stays on that line.
+  if (m_x != m_indent) {
+    int64_t right = m_x;
+    for (const auto &ch : m_buffer) {
+      right += static_cast<int64_t>(ch.cw) + m_state.pitch;
+      if (right > m_boxWidth) {
         performLinebreak();
-        x = m_x;
-        new_x = advance_width + x + m_state.pitch;
-      } else {
-        performLinebreak();
-        flush(true);
-        return;
+        break;
       }
     }
-    ch.x = x;
-    ch.y = m_y;
-    x = new_x;
   }
-
-  m_x = x;
+  for (auto &ch : m_buffer) {
+    const int advance = ch.cw + m_state.pitch;
+    if (m_x != m_indent && m_x + advance > m_boxWidth) performLinebreak();
+    ch.x = m_x;
+    ch.y = m_y;
+    m_x += advance;
+  }
   m_characters.insert(m_characters.end(), m_buffer.begin(), m_buffer.end());
   m_buffer.clear();
   m_layoutDirty = true;
@@ -1557,6 +1613,8 @@ void TextRenderBase::applyAlignment() {
     }
   }
 
+  m_links.layout(m_characters);
+
   if (std::getenv("AETHERKIRI_TEXT_TRACE") != nullptr) {
     static int logged = 0;
     if (logged < 40) {
@@ -1601,6 +1659,8 @@ tTJSVariant TextRenderBase::getCharacters(int start, int end) {
 }
 
 void TextRenderBase::clear() {
+  m_link.clear();
+  m_links = {};
   m_characters.clear();
   m_buffer.clear();
   m_state = m_default;
@@ -1757,6 +1817,10 @@ NCB_REGISTER_CLASS(TextRenderBase) {
   NCB_METHOD(done);
   NCB_METHOD(newline);
 
+  NCB_METHOD(getLinkNames);
+  NCB_METHOD(getLinkRects);
+  NCB_METHOD(isLinkContains);
+  NCB_METHOD(getLinkOfPosition);
   NCB_METHOD(getKeyWait);
   NCB_METHOD(calcShowCount);
   NCB_METHOD(redraw);

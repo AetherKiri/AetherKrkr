@@ -11720,6 +11720,7 @@ void tTJSNI_BaseLayer::UpdateChildRegion(tTJSNI_BaseLayer *child,
         if(GetCacheEnabled()) {
             // caching is enabled
             if(targvisible) {
+                if(converted.GetCount()) TransDrawable.PageChanged = true;
                 CacheRecalcRegion.Or(converted);
                 if(CacheRecalcRegion.GetCount() > TVP_CACHE_UNITE_LIMIT)
                     CacheRecalcRegion.Unite();
@@ -11751,6 +11752,7 @@ void tTJSNI_BaseLayer::InternalUpdate(const tTVPRect &rect, bool tempupdate) {
     if(!tempupdate) {
         if(GetCacheEnabled()) {
             // caching is enabled
+            TransDrawable.PageChanged = true;
             CacheRecalcRegion.Or(cr);
             if(CacheRecalcRegion.GetCount() > TVP_CACHE_UNITE_LIMIT)
                 CacheRecalcRegion.Unite();
@@ -11795,6 +11797,7 @@ void tTJSNI_BaseLayer::Update(tTVPComplexRect &rects, bool tempupdate) {
 
         if(GetCacheEnabled()) {
             // caching is enabled
+            TransDrawable.PageChanged = true;
             CacheRecalcRegion.Or(rects);
             if(CacheRecalcRegion.GetCount() > TVP_CACHE_UNITE_LIMIT)
                 CacheRecalcRegion.Unite();
@@ -11939,12 +11942,19 @@ void tTJSNI_BaseLayer::BeforeCompletion() {
     }
     if(InTransition && TransWithChildren && use_cached_transition_frames &&
        !TransDrawable.SkipSnapshotFrame) {
-        // Complete each stable page once. Transition Update() invalidates the
-        // destination every frame, so rebuilding these snapshots on every
-        // BeforeCompletion defeats the cache and repeats the entire child-tree
-        // composition during the animation.
-        if(!TransDrawable.Src1Bmp) {
-            InTransition = false; // cheat!!!
+        // Transition ticks use temporary updates, leaving the page caches
+        // clean. Actual child changes (e.g. text appearing one glyph at a
+        // time) dirty only the affected page, including a hidden source.
+        auto refresh = [](tTVPBaseTexture *&snapshot, tTVPBaseTexture *page) {
+            if(!page) return;
+            auto copy = std::make_unique<tTVPBaseTexture>(*page);
+            copy->Independ();
+            delete snapshot;
+            snapshot = copy.release();
+        };
+        if(!TransDrawable.Src1Bmp || TransDrawable.PageChanged) {
+            TransDrawable.PageChanged = false;
+            InTransition = false; // Compose the page without applying its own transition.
             tTVPBaseTexture *completed = nullptr;
             try {
                 completed = Complete();
@@ -11953,20 +11963,13 @@ void tTJSNI_BaseLayer::BeforeCompletion() {
                 InTransition = true;
                 throw;
             }
-            if(completed) {
-                auto *snapshot = new tTVPBaseTexture(*completed);
-                snapshot->Independ();
-                TransDrawable.Src1Bmp = snapshot;
-            }
+            refresh(TransDrawable.Src1Bmp, completed);
         }
 
-        if(TransSrc && !TransDrawable.Src2Bmp) {
-            tTVPBaseTexture *completed = TransSrc->Complete();
-            if(completed) {
-                auto *snapshot = new tTVPBaseTexture(*completed);
-                snapshot->Independ();
-                TransDrawable.Src2Bmp = snapshot;
-            }
+        if(TransSrc && (!TransDrawable.Src2Bmp ||
+                        TransSrc->TransDrawable.PageChanged)) {
+            TransSrc->TransDrawable.PageChanged = false;
+            refresh(TransDrawable.Src2Bmp, TransSrc->Complete());
         }
     }
 

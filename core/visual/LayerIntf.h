@@ -1170,6 +1170,9 @@ private:
         tTVPBaseTexture *Src2Bmp; // tutDivisible
         int SnapshotWarmupFrames;
         bool SkipSnapshotFrame;
+        // This layer may supply either side of a transition. Its snapshot
+        // outlives an individual CPU or GPU cache completion.
+        bool PageChanged = false;
 
         void Init(tTJSNI_BaseLayer *owner, tTVPDrawable *org) {
             Owner = owner;

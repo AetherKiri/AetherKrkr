@@ -4,18 +4,27 @@
 
 #include "ResourceManager.h"
 #include "tjsDictionary.h"
+#include "tjsArray.h"
+#include "TickCount.h"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <vector>
 
 #include <spdlog/spdlog.h>
 
 #include "RuntimeSupport.h"
+#include "ScenePreparation.h"
+#include "psbfile/PSBMediaRegistry.h"
+#include "psbfile/PSBFileExtension.h"
+#include "MotionPlayerExtension.h"
+#include "GraphicsLoadThread.h"
+#include "EventIntf.h"
 #include "StorageIntf.h"
 #include "xp3filter.h"
 
@@ -191,6 +200,7 @@ namespace {
         std::string placedPath;
         tjs_int decryptSeed = 0;
         std::uint64_t lastUse = 0;
+        bool speculative = false;
     };
 
     struct WarmMotionModuleCache {
@@ -215,7 +225,10 @@ namespace {
         return *cache;
     }
 
+    void cancelScenePrefetch();
+
     void clearWarmMotionModuleCache() {
+        cancelScenePrefetch();
         auto &cache = warmMotionModuleCache();
         cache.entries.clear();
         cache.useCounter = 0;
@@ -223,7 +236,8 @@ namespace {
 
     void rememberWarmMotionModule(
         const tTJSVariant &loaded,
-        std::shared_ptr<motion::detail::MotionSnapshot> snapshot = {}) {
+        std::shared_ptr<motion::detail::MotionSnapshot> snapshot = {},
+        bool speculative = false) {
         if(loaded.Type() != tvtObject) {
             return;
         }
@@ -249,6 +263,7 @@ namespace {
                     entry.placedPath == placedPath;
             });
         if(existing != cache.entries.end()) {
+            existing->speculative = speculative;
             existing->module = loaded;
             existing->snapshot = std::move(snapshot);
             existing->lastUse = ++cache.useCounter;
@@ -256,7 +271,7 @@ namespace {
         }
 
         cache.entries.push_back({ loaded, std::move(snapshot), placedPath,
-                                  decryptSeed, ++cache.useCounter });
+                                  decryptSeed, ++cache.useCounter, speculative });
         // Kiri scenes commonly rotate through six character resources. Keep
         // more than one parsed module warm so a later expression/source clone
         // does not synchronously reopen and parse the PSB after its short-lived
@@ -280,7 +295,7 @@ namespace {
     }
 
     WarmMotionModule reuseExactWarmMotionModule(
-        const ttstr &path, const tjs_int decryptSeed) {
+        const ttstr &path, const tjs_int decryptSeed, bool probe = false) {
         const auto placedPath = placedMotionPath(path);
         if(placedPath.empty()) {
             return {};
@@ -296,6 +311,8 @@ namespace {
         if(found == cache.entries.end()) {
             return {};
         }
+        if(probe) return *found;
+        found->speculative = false;
         found->lastUse = ++cache.useCounter;
         if(motionResourceDebugEnabled()) {
             LOGGER->info("Motion resource warm cache hit: path={}",
@@ -304,15 +321,157 @@ namespace {
         return *found;
     }
 
+    // Only an actual load can provide an alias for a split-motion request.
     tTJSVariant mostRecentWarmMotionModule() {
-        auto &cache = warmMotionModuleCache();
-        const auto recent = std::max_element(
-            cache.entries.begin(), cache.entries.end(),
-            [](const auto &left, const auto &right) {
-                return left.lastUse < right.lastUse;
-            });
-        return recent != cache.entries.end() ? recent->module : tTJSVariant{};
+        const WarmMotionModule *recent = nullptr;
+        for(const auto &entry : warmMotionModuleCache().entries)
+            if(!entry.speculative && (!recent || entry.lastUse > recent->lastUse))
+                recent = &entry;
+        return recent ? recent->module : tTJSVariant{};
     }
+
+    // Native-only work runs on a single worker. The resulting snapshot has
+    // no TJS object or registered PSB aliases until the owner publishes it.
+    struct SceneModel {
+        std::string path;
+        tjs_int seed;
+        PSB::ResourceList metadata;
+        std::shared_ptr<motion::detail::MotionSnapshot> result;
+        // Destroy the worker before any storage referenced by its lambda.
+        motion::detail::ScenePreparation task;
+
+        explicit SceneModel(const ttstr &name) :
+            path(name.AsStdString()),
+            seed(motion::ResourceManager::getEmotePSBDecryptSeed()), task(seed) {}
+
+        void start() {
+            task.start([this] {
+                using namespace motion;
+                std::vector<std::uint8_t> bytes;
+                if(!detail::ScenePreparation::readStorage(path, bytes)) return;
+                auto file = std::make_shared<PSB::PSBFile>();
+                file->setSeed(seed);
+                file->setPreParseCallback(ResourceManager::applyEmotePSBDecryptFunc);
+                if(!file->loadPSBData(bytes.data(), bytes.size(), ttstr(path)) ||
+                   file->getType() != PSB::PSBType::Motion || !file->getObjects() ||
+                   task.aborted()) return;
+                auto snapshot = std::make_shared<detail::MotionSnapshot>();
+                snapshot->path = path;
+                snapshot->file = file;
+                snapshot->objectImage = file->getObjectImage();
+                snapshot->root = file->getObjects();
+                detail::scanMotionSnapshot(*snapshot);
+                if(auto *handler = file->getTypeHandler())
+                    metadata = handler->collectResources(*file, false);
+                if(task.aborted()) return;
+                const auto *extension = motionPlayerExtension();
+                if(extension && extension->createNativePlayer) {
+                    std::string error;
+                    auto backend = extension->createNativePlayer(*snapshot, &error);
+                    if(motionResourceDebugEnabled())
+                        LOGGER->info("Motion scene prefetch: SDK ready={}", !!backend);
+                }
+                result = std::move(snapshot);
+            });
+        }
+
+        void publish() {
+            if(!result || task.aborted() ||
+               seed != motion::ResourceManager::getEmotePSBDecryptSeed()) return;
+            const ttstr name(path);
+            const auto base = TVPExtractStorageName(name);
+            result->resourceAliases.push_back(path);
+            if(name != base) result->resourceAliases.push_back(base.AsStdString());
+            result->moduleValue = result->root->toTJSVal();
+            PSB::registerRootResources({name, base}, *result->file, &metadata);
+            motion::detail::registerModuleSnapshot(result->moduleValue, result);
+            rememberWarmMotionModule(result->moduleValue, result, true);
+        }
+    };
+
+    struct ScenePrefetch final : tTVPContinuousEventCallbackIntf {
+        std::deque<ttstr> paths;
+        std::unique_ptr<SceneModel> job;
+        tTJSVariant ready;
+        tjs_int target = -1;
+        std::vector<ttstr> requested;
+        bool registered = false;
+        tjs_uint64 deadline = 0;
+
+        void detach() {
+            if(registered) TVPRemoveContinuousEventHook(this);
+            registered = false;
+        }
+
+        void cancel() {
+            paths.clear();
+            requested.clear();
+            ready.Clear();
+            if(job) {
+                job->task.cancel();
+                if(!job->task.done()) return;
+                job.reset();
+            }
+            detach();
+        }
+
+        void shutdown() {
+            cancel();
+            detach();
+            job.reset();
+        }
+
+        int state() const {
+            if(ready.Type() != tvtObject) return -1;
+            tTJSVariant value;
+            auto guard = ready;
+            if(TJS_FAILED(guard.AsObjectClosureNoAddRef().FuncCall(
+                   0, nullptr, nullptr, &value, 0, nullptr, nullptr)) ||
+               value.Type() != tvtInteger) return -1;
+            return static_cast<int>(value.AsInteger());
+        }
+
+        void OnContinuousCallback(tjs_uint64 tick) override {
+            if(job && job->task.aborted()) {
+                if(!job->task.done()) return;
+                job.reset();
+            }
+            if(ready.Type() != tvtObject || tick >= deadline) return cancel();
+            try {
+                if(state() < 0) return cancel();
+                if(job) {
+                    if(!job->task.done()) {
+                        job->task.pump();
+                        return;
+                    }
+                    auto completed = std::move(job);
+                    completed->publish();
+                }
+                while(!paths.empty()) {
+                    ttstr path = paths.front();
+                    paths.pop_front();
+                    const auto seed = motion::ResourceManager::getEmotePSBDecryptSeed();
+                    if(reuseExactWarmMotionModule(path, seed, true).snapshot) continue;
+                    auto next = std::make_unique<SceneModel>(path);
+                    next->start();
+                    job = std::move(next);
+                    return;
+                }
+            } catch(...) {
+                if(motionResourceDebugEnabled())
+                    LOGGER->info("Motion scene prefetch failed, using normal load");
+            }
+            cancel();
+        }
+    };
+
+    ScenePrefetch &scenePrefetch() {
+        // Release script references at session reset, before TJS teardown.
+        static auto *queue = new ScenePrefetch();
+        return *queue;
+    }
+
+    void cancelScenePrefetch() { scenePrefetch().cancel(); }
 
     std::uint16_t readU16LE(const std::uint8_t *data) {
         return static_cast<std::uint16_t>(data[0]) |
@@ -445,6 +604,35 @@ namespace {
 
 }
 
+// Resolve and read on the storage owner, including any title-provided archive
+// filters. The expensive LZ4 expansion must not hold TVPCreateStreamCS.
+bool motion::detail::ScenePreparation::readStorage(
+    const std::string &path, std::vector<std::uint8_t> &bytes) {
+    constexpr std::size_t limit = 64u * 1024u * 1024u;
+    constexpr char prefix[] = "lzfs://./";
+    const bool wrapped = path.rfind(prefix, 0) == 0;
+    const auto storage = wrapped ? path.substr(sizeof(prefix) - 1) : path;
+    if(!onOwner([&] {
+        auto stream = std::unique_ptr<tTJSBinaryStream>(TVPCreateStream(ttstr(storage)));
+        if(!stream) return false;
+        const auto size = stream->GetSize();
+        if(size < 9 || size > limit) return false;
+        bytes.resize(static_cast<std::size_t>(size));
+        stream->ReadBuffer(bytes.data(), static_cast<tjs_uint>(size));
+        return true;
+    })) return false;
+    const auto *ext = PSB::psbFileExtension();
+    if(wrapped && ext && ext->isCompressedFrame && ext->decompressFrame &&
+       ext->isCompressedFrame(bytes.data(), bytes.size())) {
+        std::vector<std::uint8_t> expanded;
+        std::string error;
+        if(!ext->decompressFrame(bytes.data(), bytes.size(), expanded, error))
+            return false;
+        bytes.swap(expanded);
+    }
+    return !stopping();
+}
+
 motion::ResourceManager::ResourceManager() : _state(std::make_shared<State>()) {}
 
 motion::ResourceManager::ResourceManager(iTJSDispatch2 *kag,
@@ -479,10 +667,12 @@ motion::ResourceManager::ResourceManager(iTJSDispatch2 *kag,
 }
 
 tjs_int motion::ResourceManager::getEmotePSBDecryptSeed() {
+    if(detail::ScenePreparation::onWorker()) return detail::ScenePreparation::workerSeed();
     return _decryptSeed;
 }
 
 void motion::ResourceManager::resetStaticStateForHostSession() {
+    scenePrefetch().shutdown();
     clearWarmMotionModuleCache();
     _decryptFunc.Clear();
     _decryptSeed = 0;
@@ -500,6 +690,10 @@ void motion::ResourceManager::trimStaticStateForMemoryPressure() {
 
 bool motion::ResourceManager::applyEmotePSBDecryptFunc(
     std::uint8_t *data, const std::size_t size) {
+    if(detail::ScenePreparation::onWorker())
+        return detail::ScenePreparation::onOwner([=] {
+            return ResourceManager::applyEmotePSBDecryptFunc(data, size);
+        });
     if(_decryptFunc.Type() != tvtObject ||
        !_decryptFunc.AsObjectNoAddRef()) {
         return true;
@@ -555,6 +749,8 @@ tjs_error motion::ResourceManager::setEmotePSBDecryptFunc(tTJSVariant *r,
 }
 
 tTJSVariant motion::ResourceManager::load(ttstr path) const {
+    // Foreground work takes precedence if the reader advances immediately.
+    cancelScenePrefetch();
     const auto rawPath = path.AsStdString();
     const auto loweredPath = lowercase(rawPath);
     if((loweredPath.find(".mtn") != std::string::npos ||
@@ -826,4 +1022,74 @@ motion::ResourceManager::uniqueCachedModules() const {
         });
     }
     return result;
+}
+
+tjs_error motion::ResourceManager::scenePending(tTJSVariant *result, tjs_int,
+                                                 tTJSVariant **, iTJSDispatch2 *) {
+    auto &queue = scenePrefetch();
+    if(result) {
+        *result = false;
+        try {
+            const bool waiting = queue.registered &&
+                TVPGetTickCount() < queue.deadline && queue.state() == 2;
+            if(waiting && motionResourceDebugEnabled())
+                LOGGER->info("Motion scene prefetch: waiting for pending model");
+            *result = waiting;
+        } catch(...) { queue.cancel(); }
+    }
+    return TJS_S_OK;
+}
+
+tjs_error motion::ResourceManager::prefetchScene(tTJSVariant *, tjs_int count,
+                                                  tTJSVariant **args,
+                                                  iTJSDispatch2 *) {
+    if(count != 3 || args[0]->Type() != tvtObject) return TJS_E_INVALIDPARAM;
+    auto *files = args[0]->AsObjectNoAddRef();
+    if(!files) return TJS_E_INVALIDPARAM;
+    auto &queue = scenePrefetch();
+    const auto *extension = motionPlayerExtension();
+    if(!detail::ScenePreparation::supports(extension) ||
+       !extension->createNativePlayer) return TJS_S_OK;
+    if(args[1]->Type() != tvtObject || !args[1]->AsObjectNoAddRef()) {
+        queue.cancel();
+        return TJS_S_OK;
+    }
+    std::vector<ttstr> requested;
+    const int limit = std::min<int>(10, TJSGetArrayElementCount(files));
+    for(int i = 0; i < limit; ++i) {
+        tTJSVariant value;
+        if(TJS_FAILED(files->PropGetByNum(0, i, &value, files)) ||
+           value.Type() != tvtString) break;
+        requested.emplace_back(value);
+    }
+    const auto target = static_cast<tjs_int>(*args[2]);
+    if(queue.registered && queue.target == target &&
+       queue.requested == requested && queue.state() >= 0) return TJS_S_OK;
+    queue.cancel();
+    queue.target = target;
+    queue.requested = requested;
+    for(const auto &path : requested) {
+        try {
+            if(TVPExtractStorageExt(path).AsLowerCase() == TJS_W(".psb")) {
+                if(queue.paths.size() < 2 && TVPIsExistentStorage(path) &&
+                   !reuseExactWarmMotionModule(path, _decryptSeed, true).snapshot)
+                    queue.paths.push_back(path);
+            } else {
+                TVPPreloadStandaloneGraphic(path);
+            }
+        } catch(...) {
+            // A missing optional resource must not suppress other requests.
+        }
+    }
+    if(!queue.paths.empty()) {
+        if(motionResourceDebugEnabled())
+            LOGGER->info("Motion scene prefetch: queued={}", queue.paths.size());
+        queue.ready = *args[1];
+        queue.deadline = TVPGetTickCount() + 5000;
+        if(!queue.registered) {
+            TVPAddContinuousEventHook(&queue);
+            queue.registered = true;
+        }
+    }
+    return TJS_S_OK;
 }

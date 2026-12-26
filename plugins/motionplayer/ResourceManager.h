@@ -22,6 +22,10 @@ namespace motion {
 
         explicit ResourceManager(iTJSDispatch2 *kag, tjs_int cacheSize);
 
+        static tjs_error scenePending(tTJSVariant *, tjs_int, tTJSVariant **,
+                                      iTJSDispatch2 *);
+        static tjs_error prefetchScene(tTJSVariant *, tjs_int, tTJSVariant **,
+                                       iTJSDispatch2 *);
         tTJSVariant load(ttstr path) const;
         void unload(ttstr path) const;
         void clearCache() const;

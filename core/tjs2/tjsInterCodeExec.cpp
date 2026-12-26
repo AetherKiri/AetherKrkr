@@ -2699,18 +2699,19 @@ namespace TJS {
 
         tTJSVariantClosure clo = ra_code1->AsObjectClosureNoAddRef();
         tTJSVariant *name = TJS_GET_VM_REG_ADDR(DataArea, code[2]);
-        const bool action_prop_trace = [] {
+        static const bool action_prop_trace = [] {
             const char *value = std::getenv("AETHERKIRI_ACTION_PROP_TRACE");
             return value && *value && *value != '0';
         }();
-        const std::string member_name = name->AsStringNoAddRef()
-                                            ? ttstr(name->AsStringNoAddRef()).AsStdString()
-                                            : std::string();
-        const bool interesting_action_prop =
+        // Property writes are on the VM hot path, including per-byte script
+        // callbacks. Do not convert member names when tracing is disabled.
+        const auto member_name = action_prop_trace && name->AsStringNoAddRef()
+            ? ttstr(name->AsStringNoAddRef()).AsStdString() : std::string();
+        const bool interesting_action_prop = action_prop_trace && (
             member_name == "opacity" || member_name == "visible" ||
             member_name == "left" || member_name == "top" ||
-            member_name == "width" || member_name == "height";
-        if(action_prop_trace && interesting_action_prop) {
+            member_name == "width" || member_name == "height");
+        if(interesting_action_prop) {
             spdlog::info(
                 "ActionProp.direct before desc=\"{}\" name={} targetType={} "
                 "object={} objthis={} value={}",
@@ -2730,7 +2731,7 @@ namespace TJS {
                                          : ra[-1].AsObjectNoAddRef());
         TJSTraceSavePropertySet(this, "direct", name->AsStringNoAddRef(),
                                 *TJS_GET_VM_REG_ADDR(ra, code[3]), hr);
-        if(action_prop_trace && interesting_action_prop) {
+        if(interesting_action_prop) {
             spdlog::info("ActionProp.direct after desc=\"{}\" name={} hr={}",
                          GetShortDescriptionWithClassName().AsStdString(),
                          member_name, hr);

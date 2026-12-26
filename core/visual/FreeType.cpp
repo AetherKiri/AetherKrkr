@@ -142,11 +142,14 @@ tGenericFreeTypeFace::tGenericFreeTypeFace(const ttstr &fontname,
             }
         }
 
-        if(face)
-            FT_Done_Face(face), face = nullptr;
-
-        // FreeType エンジンでファイルを開こうとしてみる
+        // Keep the enumerated face when it is the requested one. Most game
+        // fonts contain just one face, so a second open repeats every seek.
         tjs_uint index = TVP_GET_FACE_INDEX_FROM_OPTIONS(options);
+        if(face && index == face_num - 1) {
+            Face = face;
+            return;
+        }
+        if(face) FT_Done_Face(face);
         if(!OpenFaceByIndex(index, Face)) {
             // フォントを開けなかった
             TVPThrowExceptionMessage(TVPFontCannotBeUsed, fontname);

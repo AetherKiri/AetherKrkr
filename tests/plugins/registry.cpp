@@ -1237,3 +1237,24 @@ TEST_CASE("extrans registers precise wave transition provider") {
     provider->Release();
     REQUIRE(ncbAutoRegister::UnloadModule(TJS_W("extrans.dll")));
 }
+
+TEST_CASE("KAGParserEx drops unread text and boundaries when repositioned",
+          "[kag][text-layout]") {
+    ensurePluginRegistryRuntime();
+    REQUIRE(ncbAutoRegister::LoadModule(TJS_W("KAGParserEx.dll")));
+    tTJSVariant result;
+    TVPExecuteExpression(TJS_W(
+        "(function() {"
+        "  var p = new KAGParser();"
+        "  p.onScenarioLoad = function(name) {"
+        "    return 'ABC[p]\\n*next\\nXYZ[p]\\n';"
+        "  };"
+        "  p.loadScenario('fixture.ks');"
+        "  var text = p.getNextTag().text;"
+        "  p.loadScenario('fixture.ks');"
+        "  text += p.getNextTag().text;"
+        "  p.goToLabel('*next');"
+        "  return text + p.getNextTag().text;"
+        "})()"), &result);
+    CHECK(ttstr(result) == TJS_W("AAX"));
+}

@@ -18,6 +18,8 @@
 #endif
 
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <vector>
 #include <algorithm>
 #include <cctype>
@@ -173,6 +175,43 @@ static int TVPInternalEnumFonts(
     return faceCount;
 }
 
+namespace {
+    // FreeType seeks through the same font tables for the dialogue, history
+    // and menu faces. A seek in an archive may decompress the whole entry.
+    // Share immutable bytes, never the cursor or the mutable FT_Face.
+    using FontBytes = std::vector<FT_Byte>;
+
+    class FontMemoryStream final : public tTVPMemoryStream {
+        std::shared_ptr<const FontBytes> bytes;
+    public:
+        explicit FontMemoryStream(std::shared_ptr<const FontBytes> data) :
+            tTVPMemoryStream(data->data(), static_cast<tjs_uint>(data->size())),
+            bytes(std::move(data)) {}
+    };
+
+    struct RegisteredFont {
+        std::mutex mutex;
+        std::weak_ptr<const FontBytes> live;
+
+        tTJSBinaryStream *open(const ttstr &path) {
+            {
+                std::lock_guard lock(mutex);
+                if(auto bytes = live.lock()) return new FontMemoryStream(std::move(bytes));
+            }
+            std::unique_ptr<tTJSBinaryStream> stream(
+                TVPCreateBinaryStreamForRead(path, TJS_W("")));
+            if(!stream) return nullptr;
+            const auto size = stream->GetSize();
+            if(!size || size > 32u * 1024u * 1024u) return stream.release();
+            auto bytes = std::make_shared<FontBytes>(static_cast<size_t>(size));
+            stream->ReadBuffer(bytes->data(), static_cast<tjs_uint>(size));
+            std::lock_guard lock(mutex);
+            live = bytes;
+            return new FontMemoryStream(std::move(bytes));
+        }
+    };
+}
+
 /**
  *  only support little word!!!
  * @param FontPath font path str
@@ -184,17 +223,20 @@ int TVPEnumFontsProc(const ttstr &FontPath,
         return 0;
     }
 
-    tTJSBinaryStream *Stream = TVPCreateStream(FontPath, TJS_BS_READ);
-    if(!Stream) {
-        return 0;
-    }
-    int bufflen = Stream->GetSize();
-    std::vector<FT_Byte> buf;
-    buf.resize(bufflen);
-    Stream->ReadBuffer(&buf.front(), bufflen);
-    delete Stream;
-    return TVPInternalEnumFonts(&buf.front(), bufflen, FontPath, nullptr,
-                                fontNames);
+    std::unique_ptr<tTJSBinaryStream> stream(TVPCreateStream(FontPath, TJS_BS_READ));
+    if(!stream) return 0;
+    const auto size = stream->GetSize();
+    if(!size || size > INT_MAX) return 0;
+    const auto bufflen = static_cast<int>(size);
+    FontBytes buf(bufflen);
+    stream->ReadBuffer(buf.data(), bufflen);
+    stream.reset();
+    // All names in this registration share a weak reference. Re-registering
+    // a family or closing its last face cannot retain stale archive data.
+    return TVPInternalEnumFonts(buf.data(), bufflen, FontPath,
+        [font = std::make_shared<RegisteredFont>()](TVPFontNamePathInfo *info) {
+            return font->open(info->Path);
+        }, fontNames);
 }
 
 tTJSBinaryStream *TVPCreateFontStream(const ttstr &fontname) {

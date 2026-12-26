@@ -183,7 +183,8 @@ namespace PSB {
 
         void registerImageAliasesForContainer(PSBMedia *psbMedia,
                                               const ttstr &container,
-                                              const PSBFile &file) {
+                                              const PSBFile &file,
+                                              const ResourceList *prepared = nullptr) {
             if(psbMedia == nullptr || container.IsEmpty() ||
                file.getType() != PSBType::Motion) {
                 return;
@@ -197,7 +198,9 @@ namespace PSB {
             ttstr normalizedContainer = container;
             psbMedia->NormalizeDomainName(normalizedContainer);
             const auto containerKey = normalizedContainer.AsStdString();
-            auto resources = handler->collectResources(file, false);
+            const auto local = prepared ? ResourceList{} :
+                handler->collectResources(file, false);
+            const auto &resources = prepared ? *prepared : local;
             for(auto &metadata : resources) {
                 auto *image = dynamic_cast<ImageMetadata *>(metadata.get());
                 if(image == nullptr) {
@@ -393,7 +396,8 @@ namespace PSB {
 
         void registerMotionSliceSetForContainer(PSBMedia *psbMedia,
                                                 const ttstr &container,
-                                                const PSBFile &file) {
+                                                const PSBFile &file,
+                                                const ResourceList *prepared = nullptr) {
             if(psbMedia == nullptr || container.IsEmpty() ||
                file.getType() != PSBType::Motion) {
                 return;
@@ -412,7 +416,9 @@ namespace PSB {
                 return;
             }
 
-            auto resources = handler->collectResources(file, false);
+            const auto local = prepared ? ResourceList{} :
+                handler->collectResources(file, false);
+            const auto &resources = prepared ? *prepared : local;
             std::vector<std::string> imageKeys;
             std::unordered_set<std::string> usedIndexes;
             std::uint32_t syntheticIndex = 0;
@@ -492,17 +498,23 @@ namespace PSB {
     }
 
     void registerRootResources(const std::vector<ttstr> &containers,
-                               const PSBFile &file) {
+                               const PSBFile &file, const ResourceList *prepared) {
         initPSBMedia();
         auto *psbMedia = GetGlobalPSBMedia();
         if(psbMedia == nullptr) {
             return;
         }
+        // The metadata walk is independent of both container name and alias.
+        ResourceList local;
+        if(!prepared && file.getType() == PSBType::Motion && file.getTypeHandler()) {
+            local = file.getTypeHandler()->collectResources(file, false);
+            prepared = &local;
+        }
         for(const auto &container : containers) {
             registerRootResourcesForContainer(psbMedia, container,
                                               file.getObjects());
-            registerImageAliasesForContainer(psbMedia, container, file);
-            registerMotionSliceSetForContainer(psbMedia, container, file);
+            registerImageAliasesForContainer(psbMedia, container, file, prepared);
+            registerMotionSliceSetForContainer(psbMedia, container, file, prepared);
         }
     }
 

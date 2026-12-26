@@ -116,4 +116,7 @@ public:
 // a partially decoded layer.
 void TVPPreloadGraphic(const ttstr &name);
 
+// Resolve an optional extension and skip images requiring mask/province merging.
+void TVPPreloadStandaloneGraphic(ttstr name);
+
 #endif // __GRAPHICS_LOAD_THREAD_H__

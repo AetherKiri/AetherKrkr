@@ -6,6 +6,7 @@
 #include "PsbValueReader.h"
 #include "MotionPlayerExtension.h"
 #include "ResourceManager.h"
+#include "ScenePreparation.h"
 
 #include <algorithm>
 #include <cctype>
@@ -1464,6 +1465,15 @@ namespace motion::detail {
         }
     }
 
+    void scanMotionSnapshot(MotionSnapshot &snapshot) {
+        std::vector<std::string> pathParts, embedded;
+        scanValue(std::const_pointer_cast<PSB::PSBDictionary>(snapshot.root),
+                  pathParts, snapshot, embedded);
+        for(const auto &path : embedded)
+            appendUnique(snapshot.sourceCandidates, path);
+        collectControlMetadata(snapshot);
+    }
+
     std::shared_ptr<MotionSnapshot> loadMotionSnapshot(const ttstr &path,
                                                        const tjs_int decryptSeed) {
         const auto timingStart = std::chrono::steady_clock::now();
@@ -1499,15 +1509,8 @@ namespace motion::detail {
         appendResourceAlias(*snapshot, TVPExtractStorageName(path));
         PSB::registerRootResources({ path, TVPExtractStorageName(path) }, *file);
 
-        std::vector<std::string> pathParts;
-        std::vector<std::string> embeddedResourcePaths;
-        scanValue(std::const_pointer_cast<PSB::PSBDictionary>(root), pathParts,
-                  *snapshot, embeddedResourcePaths);
-        for(const auto &resourcePath : embeddedResourcePaths) {
-            appendUnique(snapshot->sourceCandidates, resourcePath);
-        }
-        const auto timingTreeScanned = std::chrono::steady_clock::now();
-        collectControlMetadata(*snapshot);
+        const auto timingRegistered = std::chrono::steady_clock::now();
+        scanMotionSnapshot(*snapshot);
         const auto timingControlsCollected = std::chrono::steady_clock::now();
         if(LOGGER && shouldLogMotionSnapshotPath(snapshot->path)) {
             const auto elapsedMs = [](const auto begin, const auto end) {
@@ -1515,12 +1518,12 @@ namespace motion::detail {
                     .count();
             };
             LOGGER->info(
-                "motion snapshot timing: path={} file_ms={:.2f} module_ms={:.2f} scan_ms={:.2f} controls_ms={:.2f} total_ms={:.2f}",
+                "motion snapshot timing: path={} file_ms={:.2f} module_ms={:.2f} register_ms={:.2f} scan_ms={:.2f} total_ms={:.2f}",
                 snapshot->path,
                 elapsedMs(timingStart, timingFileLoaded),
                 elapsedMs(timingFileLoaded, timingModuleBuilt),
-                elapsedMs(timingModuleBuilt, timingTreeScanned),
-                elapsedMs(timingTreeScanned, timingControlsCollected),
+                elapsedMs(timingModuleBuilt, timingRegistered),
+                elapsedMs(timingRegistered, timingControlsCollected),
                 elapsedMs(timingStart, timingControlsCollected));
         }
         if(LOGGER && shouldLogMotionSnapshotPath(snapshot->path)) {
