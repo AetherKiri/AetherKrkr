@@ -462,6 +462,7 @@ class Motion {
 };
 
 NCB_REGISTER_CLASS(Motion) {
+    NCB_METHOD_RAW_CALLBACK(scenePending, &ResourceManager::scenePending, TJS_STATICMEMBER);
     NCB_METHOD_RAW_CALLBACK(prefetchScene, &ResourceManager::prefetchScene,
                             TJS_STATICMEMBER);
     Method(TJS_W("getD3DAvailable"), &Player::getD3DAvailable);

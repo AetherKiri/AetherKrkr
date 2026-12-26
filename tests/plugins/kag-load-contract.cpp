@@ -2,6 +2,8 @@
 
 #include "ScriptMgnIntf.h"
 #include "KagScenePrefetch.h"
+#include "motionplayer/ScenePreparation.h"
+#include <chrono>
 #include "tjs.h"
 
 namespace {
@@ -355,14 +357,17 @@ TEST_CASE("KAG scene prefetch reads only the next linear animated update",
           "[kag][prefetch]") {
     ScriptEngineOwner engine;
     engine->ExecScript(TJS_W(R"tjs(
-        var kag = %[skipMode:0, inTransition:0,
-                    conductor:%[mWait:2, status:1, lastTagName:"msg", waitUntil:%[click:1]]];
+        var waits = 0, plays = 0, pending = 0;
+        var kag = %[skipMode:0, waitTime:function(ms,skip,raw) { global.waits++; }];
         var uselzfs = 1, requests = [], calls = 0, guard;
-        var Motion = %[prefetchScene:function(items, ready) {
+        var Motion = %[scenePending:function() { return global.pending; },
+                      prefetchScene:function(items, ready, index) {
             global.requests.add(items);
             global.guard = ready;
         }];
         class KAGWorldPlugin {
+            var kag = global.kag;
+            function sceneplay(tag) { global.plays++; return tag; }
             var enableMotionAnimEffect = true;
             var player = %[working:1, cur:0, scenario:%[lines:[]]];
             function addTag(name, obj) { global.calls++; return obj; }
@@ -390,13 +395,9 @@ TEST_CASE("KAG scene prefetch reads only the next linear animated update",
     CHECK(evaluateString(engine.operator->(), TJS_W("requests[0].join(',')")) ==
           TJS_W("stage,lzfs://./a.psb,lzfs://./b.psb"));
     CHECK(evaluateInteger(engine.operator->(), TJS_W("world.player.cur")) == 0);
-    CHECK(evaluateInteger(engine.operator->(), TJS_W("guard()")) == 0);
-    engine->ExecScript(TJS_W("kag.conductor.status = 2; kag.inTransition = 1;"));
-    CHECK(evaluateInteger(engine.operator->(), TJS_W("guard()")) == 0);
-    engine->ExecScript(TJS_W("kag.inTransition = 0;"));
-    CHECK(evaluateInteger(engine.operator->(), TJS_W("guard()")) == 0);
-    engine->ExecScript(TJS_W("kag.conductor.lastTagName = 'p';"));
     CHECK(evaluateInteger(engine.operator->(), TJS_W("guard()")) == 1);
+    engine->ExecScript(TJS_W("world.player.cur = 2;"));
+    CHECK(evaluateInteger(engine.operator->(), TJS_W("guard()")) == 2);
     engine->ExecScript(TJS_W("world.player.cur++;"));
     CHECK(evaluateInteger(engine.operator->(), TJS_W("guard()")) == -1);
     engine->ExecScript(TJS_W("world.player.cur = 0;"));
@@ -410,4 +411,62 @@ TEST_CASE("KAG scene prefetch reads only the next linear animated update",
                             TJS_W("requests[2].count"),
                             TJS_W("requests[3].count")})
         CHECK(evaluateInteger(engine.operator->(), expr) == 0);
+
+    engine->ExecScript(TJS_W(R"tjs(
+        world.enableMotionAnimEffect = 1;
+        world.player.scenario.lines = [
+            ["envupdate", "update", [], "trans", %[]],
+            "cg_sample", [2,1], ["startline"], ["delayrun","label","envupdate"],
+            1, [3,1], ["startline"], update
+        ];
+        world.player.cur = 1;
+        world.addTag("envupdate");
+    )tjs"));
+    REQUIRE(evaluateInteger(engine.operator->(), TJS_W("requests.count")) == 5);
+    CHECK(evaluateInteger(engine.operator->(), TJS_W("requests[4].count")) == 3);
+    engine->ExecScript(TJS_W("world.player.cur=8; pending=1;"));
+    CHECK(evaluateInteger(engine.operator->(), TJS_W("guard()")) == 2);
+    CHECK(evaluateInteger(engine.operator->(), TJS_W("world.sceneplay(17)")) == -3);
+    CHECK(evaluateInteger(engine.operator->(), TJS_W("waits")) == 1);
+    CHECK(evaluateInteger(engine.operator->(), TJS_W("plays")) == 0);
+    engine->ExecScript(TJS_W("pending=0;"));
+    CHECK(evaluateInteger(engine.operator->(), TJS_W("world.sceneplay(17)")) == 17);
+    CHECK(evaluateInteger(engine.operator->(), TJS_W("plays")) == 1);
+    engine->ExecScript(TJS_W("world.player.scenario = %[lines:[]];"));
+    CHECK(evaluateInteger(engine.operator->(), TJS_W("guard()")) == -1);
+}
+
+TEST_CASE("Motion preparation publishes on the owner and cancels without a final pump",
+          "[motion][prefetch]") {
+    using motion::detail::ScenePreparation;
+    const auto owner = std::this_thread::get_id();
+    bool onOwner = false, onWorker = false, ready = false;
+    {
+        ScenePreparation task;
+        task.start([&] {
+            onWorker = std::this_thread::get_id() != owner && ScenePreparation::onWorker();
+            ready = ScenePreparation::onOwner([&] {
+                onOwner = std::this_thread::get_id() == owner && !ScenePreparation::onWorker();
+                return true;
+            });
+        });
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while(!task.done() && std::chrono::steady_clock::now() < until) {
+            task.pump();
+            std::this_thread::yield();
+        }
+        REQUIRE(task.done());
+        CHECK_FALSE(task.aborted());
+    }
+    CHECK(onOwner);
+    CHECK(onWorker);
+    CHECK(ready);
+    {
+        ScenePreparation task;
+        task.start([&] {
+            ready = ScenePreparation::onOwner([] { return true; });
+        });
+        task.cancel();
+    }
+    CHECK_FALSE(ready);
 }

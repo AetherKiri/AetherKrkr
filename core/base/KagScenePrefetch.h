@@ -2,32 +2,62 @@
 
 #include "tjsCommHead.h"
 
-// KAGEX queues a page break after advancing the compiled scenario cursor.
-// Read only literal redraws in the next linear update. Do not call getLine,
-// expand tags or cross a choice, jump or another message while looking ahead.
+// Read literal redraws from KAGEX's compiled, linear scenario data without
+// invoking getLine or expanding tags. Start while the previous transition
+// plays, with the page break as a fallback. Never follow control flow.
 inline const tjs_char *TVPGetKagScenePrefetchScript() {
     return TJS_W(R"tjs(
 (function() {
     if (typeof global.KAGWorldPlugin != "Object") return;
     var world = global.KAGWorldPlugin;
     if (typeof world.addTag != "Object" || typeof world.__akAddTag != "undefined") return;
+    if (typeof world.sceneplay == "Object") {
+        world.__akScenePlay = &world.sceneplay;
+        world.sceneplay = function() {
+            if (typeof global.Motion == "Object" &&
+                typeof global.Motion.scenePending == "Object" &&
+                global.Motion.scenePending() && typeof this.kag.waitTime == "Object") {
+                // The conductor's retry result requeues this same tag. Keep
+                // drawing the old page while a fast reader catches up to I/O.
+                this.kag.waitTime(1, false, true);
+                return -3;
+            }
+            return (global.KAGWorldPlugin.__akScenePlay incontextof this)(...);
+        };
+    }
     world.__akAddTag = &world.addTag;
     world.addTag = function(tag) {
         var result = (global.KAGWorldPlugin.__akAddTag incontextof this)(...);
-        if (tag != "p") return result;
+        var early = tag == "envupdate";
+        if (!early && tag != "p") return result;
         try {
             if (typeof global.Motion != "Object" ||
                 typeof global.Motion.prefetchScene != "Object") return result;
-            var files = [];
+            var files = [], target = -1;
             var player = this.player;
             if (player && player.working && !global.kag.skipMode && this.enableMotionAnimEffect) {
                 var lines = player.scenario.lines;
-                for (var i = player.cur; i < lines.count && i < player.cur + 8; ++i) {
+                if (early) {
+                    if (player.cur < 1) return result;
+                    var previous = lines[player.cur - 1];
+                    if (!(previous instanceof "Array") || previous[0] != "envupdate" ||
+                        previous[1] != "update") return result;
+                    var transition = false;
+                    for (var n = 3; n < previous.count; n += 2)
+                        if (previous[n] == "trans") { transition = true; break; }
+                    if (!transition) return result;
+                }
+                var messages = 0;
+                for (var i = player.cur; i < lines.count && i < player.cur + 16; ++i) {
                     var line = lines[i];
+                    if (early && typeof line == "String" && line.indexOf("cg_") == 0) continue;
+                    if (early && typeof line == "Integer" && ++messages == 1) continue;
                     if (!(line instanceof "Array")) break;
                     if (line[0] == "startline" ||
-                        (i == player.cur && typeof line[0] == "Integer")) continue;
+                        (early && line[0] == "delayrun" && line[2] == "envupdate") ||
+                        ((early || i == player.cur) && typeof line[0] == "Integer")) continue;
                     if (line[0] != "envupdate" || line[1] != "update") break;
+                    target = i;
                     var update = line[2], motions = 0;
                     for (var j = 0; j < update.count && j < 64; ++j) {
                         var item = update[j];
@@ -49,20 +79,18 @@ inline const tjs_char *TVPGetKagScenePrefetchScript() {
                     break;
                 }
             }
-            // The page tag is queued before text reveal. Only run VM/SDK
-            // work once the page is actually waiting for a fresh click.
+            if (early && !files.count) return result;
             var ready = void;
             if (files.count) {
                 ready = function() {
                     var p = this.source, k = global.kag;
-                    if (!p.working || k.skipMode || p.cur != this.cursor ||
-                        p.scenario !== this.scene) return -1;
-                    var c = k.conductor, wait = c.waitUntil;
-                    return !k.inTransition && c.status == c.mWait && c.lastTagName == "p" &&
-                        wait.click !== void && wait.waitall === void && wait.timeout === void;
-                } incontextof %[source:player, cursor:player.cur, scene:player.scenario];
+                    if (!p.working || k.skipMode || p.cur < this.cursor ||
+                        p.cur > this.target || p.scenario !== this.scene) return -1;
+                    if (p.cur == this.target) return 2;
+                    return 1;
+                } incontextof %[source:player, cursor:player.cur, scene:player.scenario, target:target];
             }
-            global.Motion.prefetchScene(files, ready);
+            global.Motion.prefetchScene(files, ready, target);
         } catch(e) {}
         return result;
     };
