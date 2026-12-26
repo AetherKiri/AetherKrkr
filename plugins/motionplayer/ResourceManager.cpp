@@ -4,18 +4,24 @@
 
 #include "ResourceManager.h"
 #include "tjsDictionary.h"
+#include "tjsArray.h"
+#include "TickCount.h"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <vector>
 
 #include <spdlog/spdlog.h>
 
 #include "RuntimeSupport.h"
+#include "MotionPlayerExtension.h"
+#include "GraphicsLoadThread.h"
+#include "EventIntf.h"
 #include "StorageIntf.h"
 #include "xp3filter.h"
 
@@ -191,6 +197,7 @@ namespace {
         std::string placedPath;
         tjs_int decryptSeed = 0;
         std::uint64_t lastUse = 0;
+        bool speculative = false;
     };
 
     struct WarmMotionModuleCache {
@@ -215,7 +222,10 @@ namespace {
         return *cache;
     }
 
+    void cancelScenePrefetch();
+
     void clearWarmMotionModuleCache() {
+        cancelScenePrefetch();
         auto &cache = warmMotionModuleCache();
         cache.entries.clear();
         cache.useCounter = 0;
@@ -223,7 +233,8 @@ namespace {
 
     void rememberWarmMotionModule(
         const tTJSVariant &loaded,
-        std::shared_ptr<motion::detail::MotionSnapshot> snapshot = {}) {
+        std::shared_ptr<motion::detail::MotionSnapshot> snapshot = {},
+        bool speculative = false) {
         if(loaded.Type() != tvtObject) {
             return;
         }
@@ -249,6 +260,7 @@ namespace {
                     entry.placedPath == placedPath;
             });
         if(existing != cache.entries.end()) {
+            existing->speculative = speculative;
             existing->module = loaded;
             existing->snapshot = std::move(snapshot);
             existing->lastUse = ++cache.useCounter;
@@ -256,7 +268,7 @@ namespace {
         }
 
         cache.entries.push_back({ loaded, std::move(snapshot), placedPath,
-                                  decryptSeed, ++cache.useCounter });
+                                  decryptSeed, ++cache.useCounter, speculative });
         // Kiri scenes commonly rotate through six character resources. Keep
         // more than one parsed module warm so a later expression/source clone
         // does not synchronously reopen and parse the PSB after its short-lived
@@ -280,7 +292,7 @@ namespace {
     }
 
     WarmMotionModule reuseExactWarmMotionModule(
-        const ttstr &path, const tjs_int decryptSeed) {
+        const ttstr &path, const tjs_int decryptSeed, bool probe = false) {
         const auto placedPath = placedMotionPath(path);
         if(placedPath.empty()) {
             return {};
@@ -296,6 +308,8 @@ namespace {
         if(found == cache.entries.end()) {
             return {};
         }
+        if(probe) return *found;
+        found->speculative = false;
         found->lastUse = ++cache.useCounter;
         if(motionResourceDebugEnabled()) {
             LOGGER->info("Motion resource warm cache hit: path={}",
@@ -304,15 +318,85 @@ namespace {
         return *found;
     }
 
+    // Only an actual load can provide an alias for a split-motion request.
     tTJSVariant mostRecentWarmMotionModule() {
-        auto &cache = warmMotionModuleCache();
-        const auto recent = std::max_element(
-            cache.entries.begin(), cache.entries.end(),
-            [](const auto &left, const auto &right) {
-                return left.lastUse < right.lastUse;
-            });
-        return recent != cache.entries.end() ? recent->module : tTJSVariant{};
+        const WarmMotionModule *recent = nullptr;
+        for(const auto &entry : warmMotionModuleCache().entries)
+            if(!entry.speculative && (!recent || entry.lastUse > recent->lastUse))
+                recent = &entry;
+        return recent ? recent->module : tTJSVariant{};
     }
+
+    struct ScenePrefetch final : tTVPContinuousEventCallbackIntf {
+        std::deque<ttstr> paths;
+        std::shared_ptr<motion::detail::MotionSnapshot> pending;
+        tTJSVariant ready;
+        bool registered = false;
+        tjs_uint64 deadline = 0;
+        tjs_uint64 earliestTick = 0;
+
+        void cancel() {
+            if(registered) TVPRemoveContinuousEventHook(this);
+            registered = false;
+            paths.clear();
+            pending.reset();
+            ready.Clear();
+        }
+
+        void OnContinuousCallback(tjs_uint64 tick) override {
+            if(tick < earliestTick) return;
+            if(tick >= deadline) return cancel();
+            // Script callbacks and the native graphics context belong to
+            // the engine thread. Separate parsing and SDK creation across
+            // ticks and leave the normal load path intact on a miss.
+            try {
+                tTJSVariant state;
+                // Hold the callback locally in case a script cancels the queue.
+                auto guard = ready;
+                if(TJS_FAILED(guard.AsObjectClosureNoAddRef().FuncCall(
+                       0, nullptr, nullptr, &state, 0, nullptr, nullptr)) ||
+                   state.Type() != tvtInteger || state.AsInteger() < 0)
+                    return cancel();
+                if(!state.AsInteger()) return;
+                if(pending) {
+                    auto snapshot = std::move(pending);
+                    const auto *extension = motion::motionPlayerExtension();
+                    if(extension && extension->createNativePlayer) {
+                        std::string error;
+                        auto backend = extension->createNativePlayer(*snapshot, &error);
+                        if(motionResourceDebugEnabled())
+                            LOGGER->info("Motion scene prefetch: SDK ready={}", !!backend);
+                    }
+                } else if(!paths.empty()) {
+                    ttstr path = paths.front();
+                    paths.pop_front();
+                    const auto seed = motion::ResourceManager::getEmotePSBDecryptSeed();
+                    if(!reuseExactWarmMotionModule(path, seed, true).snapshot) {
+                        auto snapshot = motion::detail::loadMotionSnapshot(path, seed);
+                        if(snapshot) {
+                            rememberWarmMotionModule(snapshot->moduleValue, snapshot, true);
+                            pending = std::move(snapshot);
+                        }
+                    }
+                }
+            } catch(...) {
+                if(motionResourceDebugEnabled())
+                    LOGGER->info("Motion scene prefetch failed, using normal load");
+                return cancel();
+            }
+            // Always leave a presentation opportunity between expensive steps.
+            earliestTick = TVPGetTickCount() + 32;
+            if(!pending && paths.empty()) cancel();
+        }
+    };
+
+    ScenePrefetch &scenePrefetch() {
+        // Release script references at session reset, before TJS teardown.
+        static auto *queue = new ScenePrefetch();
+        return *queue;
+    }
+
+    void cancelScenePrefetch() { scenePrefetch().cancel(); }
 
     std::uint16_t readU16LE(const std::uint8_t *data) {
         return static_cast<std::uint16_t>(data[0]) |
@@ -555,6 +639,8 @@ tjs_error motion::ResourceManager::setEmotePSBDecryptFunc(tTJSVariant *r,
 }
 
 tTJSVariant motion::ResourceManager::load(ttstr path) const {
+    // Foreground work takes precedence if the reader advances immediately.
+    cancelScenePrefetch();
     const auto rawPath = path.AsStdString();
     const auto loweredPath = lowercase(rawPath);
     if((loweredPath.find(".mtn") != std::string::npos ||
@@ -826,4 +912,46 @@ motion::ResourceManager::uniqueCachedModules() const {
         });
     }
     return result;
+}
+
+tjs_error motion::ResourceManager::prefetchScene(tTJSVariant *, tjs_int count,
+                                                  tTJSVariant **args,
+                                                  iTJSDispatch2 *) {
+    if(count != 2 || args[0]->Type() != tvtObject) return TJS_E_INVALIDPARAM;
+    auto *files = args[0]->AsObjectNoAddRef();
+    if(!files) return TJS_E_INVALIDPARAM;
+    auto &queue = scenePrefetch();
+    queue.cancel();
+    const auto *extension = motionPlayerExtension();
+    if(!extension || !extension->createNativePlayer) return TJS_S_OK;
+    if(args[1]->Type() != tvtObject || !args[1]->AsObjectNoAddRef())
+        return TJS_S_OK;
+    const int limit = std::min<int>(10, TJSGetArrayElementCount(files));
+    for(int i = 0; i < limit; ++i) {
+        tTJSVariant value;
+        if(TJS_FAILED(files->PropGetByNum(0, i, &value, files)) ||
+           value.Type() != tvtString) break;
+        try {
+            ttstr path(value);
+            if(TVPExtractStorageExt(path).AsLowerCase() == TJS_W(".psb")) {
+                if(queue.paths.size() < 2 && TVPIsExistentStorage(path))
+                    queue.paths.push_back(path);
+            } else {
+                TVPPreloadStandaloneGraphic(path);
+            }
+        } catch(...) {
+            // A missing optional resource must not suppress other requests.
+        }
+    }
+    if(!queue.paths.empty()) {
+        if(motionResourceDebugEnabled())
+            LOGGER->info("Motion scene prefetch: queued={}", queue.paths.size());
+        queue.ready = *args[1];
+        queue.earliestTick = TVPGetTickCount() + 32;
+        // Do not retain a stale scenario if the game enters another mode.
+        queue.deadline = queue.earliestTick + 5000;
+        TVPAddContinuousEventHook(&queue);
+        queue.registered = true;
+    }
+    return TJS_S_OK;
 }

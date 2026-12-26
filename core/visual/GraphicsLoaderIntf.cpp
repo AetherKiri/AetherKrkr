@@ -1920,6 +1920,19 @@ tTVPGraphicHandlerType *TVPFindGraphicLoadHandler(ttstr &_name, ttstr *maskname,
     return handler;
 }
 //---------------------------------------------------------------------------
+void TVPPreloadStandaloneGraphic(ttstr name) {
+    if(!TVPGraphicCacheEnabled || !TVPGraphicCacheLimit || name.IsEmpty())
+        return;
+    ttstr mask, province;
+    if(!TVPFindGraphicLoadHandler(name, &mask, &province) ||
+       !mask.IsEmpty() || !province.IsEmpty())
+        return;
+    const auto ext = TVPExtractStorageExt(name).AsLowerCase();
+    if(ext == TJS_W(".jpg") || ext == TJS_W(".jpeg") ||
+       ext == TJS_W(".tlg") || ext == TJS_W(".png"))
+        TVPPreloadGraphic(name);
+}
+
 static tTVPBitmap *
 TVPInternalLoadBitmap(const ttstr &_name, tjs_uint32 keyidx, tjs_uint desw,
                       tjs_int desh,

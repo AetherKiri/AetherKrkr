@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "ScriptMgnIntf.h"
+#include "KagScenePrefetch.h"
 #include "tjs.h"
 
 namespace {
@@ -348,4 +349,65 @@ TEST_CASE("KAG wait repair respects a transition already in progress",
     CHECK(evaluateInteger(engine.operator->(), TJS_W("signals")) == 1);
     engine->ExecScript(TJS_W("kag.conductor.pendings[0].trans = %[time:500];"));
     CHECK(repair() == 0);
+}
+
+TEST_CASE("KAG scene prefetch reads only the next linear animated update",
+          "[kag][prefetch]") {
+    ScriptEngineOwner engine;
+    engine->ExecScript(TJS_W(R"tjs(
+        var kag = %[skipMode:0, inTransition:0,
+                    conductor:%[mWait:2, status:1, lastTagName:"msg", waitUntil:%[click:1]]];
+        var uselzfs = 1, requests = [], calls = 0, guard;
+        var Motion = %[prefetchScene:function(items, ready) {
+            global.requests.add(items);
+            global.guard = ready;
+        }];
+        class KAGWorldPlugin {
+            var enableMotionAnimEffect = true;
+            var player = %[working:1, cur:0, scenario:%[lines:[]]];
+            function addTag(name, obj) { global.calls++; return obj; }
+        }
+        function redraw(file, options=void) {
+            return %[redraw:%[imageFile:%[file:file,options:options]]];
+        }
+        var update = ["envupdate","update",[
+            ["new","layer","character"], redraw("stage"), redraw("stage"),
+            redraw("a.psb", %[timelines:[]]), redraw("a.psb", %[timelines:[]]),
+            redraw("b.psb", %[variables:%[]]), redraw("c.psb", %[variables:%[]]),
+            redraw("index.psb"), redraw("https://example.invalid/layer.png")
+        ]];
+    )tjs"));
+    engine->ExecScript(TVPGetKagScenePrefetchScript());
+    engine->ExecScript(TVPGetKagScenePrefetchScript());
+    engine->ExecScript(TJS_W(
+        "var world = new KAGWorldPlugin();"
+        "world.player.scenario.lines = [[1, 2], ['startline'], update];"
+        "world.addTag('msg', 1);"
+        "var forwarded = world.addTag('p', 42);"));
+    CHECK(evaluateInteger(engine.operator->(), TJS_W("calls")) == 2);
+    CHECK(evaluateInteger(engine.operator->(), TJS_W("forwarded")) == 42);
+    REQUIRE(evaluateInteger(engine.operator->(), TJS_W("requests.count")) == 1);
+    CHECK(evaluateString(engine.operator->(), TJS_W("requests[0].join(',')")) ==
+          TJS_W("stage,lzfs://./a.psb,lzfs://./b.psb"));
+    CHECK(evaluateInteger(engine.operator->(), TJS_W("world.player.cur")) == 0);
+    CHECK(evaluateInteger(engine.operator->(), TJS_W("guard()")) == 0);
+    engine->ExecScript(TJS_W("kag.conductor.status = 2; kag.inTransition = 1;"));
+    CHECK(evaluateInteger(engine.operator->(), TJS_W("guard()")) == 0);
+    engine->ExecScript(TJS_W("kag.inTransition = 0;"));
+    CHECK(evaluateInteger(engine.operator->(), TJS_W("guard()")) == 0);
+    engine->ExecScript(TJS_W("kag.conductor.lastTagName = 'p';"));
+    CHECK(evaluateInteger(engine.operator->(), TJS_W("guard()")) == 1);
+    engine->ExecScript(TJS_W("world.player.cur++;"));
+    CHECK(evaluateInteger(engine.operator->(), TJS_W("guard()")) == -1);
+    engine->ExecScript(TJS_W("world.player.cur = 0;"));
+
+    engine->ExecScript(TJS_W(
+        "world.player.scenario.lines = [['jump'], update]; world.addTag('p');"
+        "world.player.scenario.lines = [update]; kag.skipMode = 1; world.addTag('p');"
+        "kag.skipMode = 0; world.enableMotionAnimEffect = 0; world.addTag('p');"));
+    REQUIRE(evaluateInteger(engine.operator->(), TJS_W("requests.count")) == 4);
+    for(const auto *expr : {TJS_W("requests[1].count"),
+                            TJS_W("requests[2].count"),
+                            TJS_W("requests[3].count")})
+        CHECK(evaluateInteger(engine.operator->(), expr) == 0);
 }

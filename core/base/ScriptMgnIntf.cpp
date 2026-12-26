@@ -17,6 +17,7 @@
 #include "tjsArray.h"
 #include "ScriptMgnIntf.h"
 #include "StartupPatchState.h"
+#include "KagScenePrefetch.h"
 #include "StorageIntf.h"
 #include "DebugIntf.h"
 #include "WindowIntf.h"
@@ -3098,6 +3099,14 @@ static void TVPApplyPostScriptCompatibilityPatches(const ttstr &shortname) {
     } catch(...) {
         spdlog::warn(
             "Failed to apply compatibility hook for message edge argument routing");
+    }
+
+    if(patchWorld) try {
+        TVPExecuteScript(TVPGetKagScenePrefetchScript(),
+                         TJS_W("AetherKiriScenePrefetch"), 0,
+                         static_cast<tTJSVariant *>(nullptr));
+    } catch(...) {
+        spdlog::warn("Could not install KAG scene prefetch");
     }
 
     if(patchWorld) try {
