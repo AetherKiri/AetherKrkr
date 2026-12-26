@@ -33,7 +33,7 @@ public:
         install(TJS_W("Layer"), TVPCreateNativeClass_Layer());
         run(TJS_W(
             "var clicks = 0, ups = 0, downs = 0, doubles = 0;\n"
-            "var releasesCapture = false, revealOnDown = false;\n"
+            "var releasesCapture = false, revealOnDown = false, hideOnDown = false;\n"
             "var window = new Window();\n"
             "class ReplaySurface extends Layer {\n"
             "  function ReplaySurface(window) { super.Layer(window, null); }\n"
@@ -53,8 +53,14 @@ public:
             "  var exp = 'clicks++', onclick = 'clicks++', pressed = false;\n"
             "  function _evalOnClick() { global.clicks++; }\n"
             "  function onDoubleClick(x, y) { global.doubles++; }\n"
+            "  function onTouchDown(x, y, cx, cy, id) {\n"
+            "    global.downs++;\n"
+            "    if(global.hideOnDown) visible = false;\n"
+            "  }\n"
+            "  function onTouchUp(x, y, cx, cy, id) { global.ups++; }\n"
             "  function onMouseDown(x, y, button, flags) {\n"
             "    global.downs++; pressed = true;\n"
+            "    if(global.hideOnDown) visible = false;\n"
             "    if(global.releasesCapture) releaseCapture();\n"
             "  }\n"
             "  function onMouseUp(x, y, button, flags) {\n"
@@ -155,6 +161,44 @@ TEST_CASE("an unavailable custom cursor cannot interrupt a pointer gesture",
 
     runtime.run(TJS_W("button.cursor = -21;"));
     CHECK(runtime.value(TJS_W("button.cursor")) == -21);
+}
+
+TEST_CASE("a button hidden during mouse-down cannot capture the next press",
+          "[input][gesture]") {
+    PointerRuntime runtime;
+    runtime.run(TJS_W("button.visible = true; hideOnDown = true;"));
+    runtime.down();
+    REQUIRE(runtime.value(TJS_W("downs")) == 1);
+    REQUIRE(runtime.value(TJS_W("button.visible")) == 0);
+    // A synchronous load discards the release event from the old page.
+    runtime.down();
+    runtime.clickAndUp();
+    CHECK(runtime.value(TJS_W("downs")) == 1);
+    CHECK(runtime.value(TJS_W("ups")) == 0);
+}
+
+TEST_CASE("a new press retests the page after a dialog swallowed mouse-up",
+          "[input][gesture]") {
+    PointerRuntime runtime;
+    runtime.run(TJS_W("button.visible = true;"));
+    runtime.down();
+    REQUIRE(runtime.value(TJS_W("downs")) == 1);
+    runtime.run(TJS_W("button.left = 500;"));
+    runtime.down();
+    runtime.clickAndUp();
+    CHECK(runtime.value(TJS_W("downs")) == 1);
+    CHECK(runtime.value(TJS_W("ups")) == 0);
+}
+
+TEST_CASE("a dismissed button cannot capture a touch on the replacement page",
+          "[input][gesture]") {
+    PointerRuntime runtime;
+    runtime.run(TJS_W("button.visible = true; hideOnDown = true;"));
+    runtime.manager->PrimaryTouchDown(300, 200, 1, 1, 7);
+    REQUIRE(runtime.value(TJS_W("downs")) == 1);
+    REQUIRE(runtime.value(TJS_W("button.visible")) == 0);
+    runtime.manager->PrimaryTouchUp(300, 200, 1, 1, 7);
+    CHECK(runtime.value(TJS_W("ups")) == 0);
 }
 
 TEST_CASE("a button that releases capture can still finish its own click",

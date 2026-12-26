@@ -55,7 +55,7 @@ TEST_CASE("unloading windowEx restores the engine expression evaluator",
         CHECK(runtime.evaluate(TJS_W("Scripts.eval")).AsObjectNoAddRef() !=
               original.AsObjectNoAddRef());
         CHECK(runtime.evaluate(TJS_W("Scripts.eval('21 * 2')")).AsInteger() == 42);
-        runtime.evaluate(TJS_W("Scripts.setEvalErrorLog(false)"));
+        CHECK(runtime.evaluate(TJS_W("Scripts.setEvalErrorLog(false)")).AsInteger() == 1);
         CHECK(runtime.evaluate(TJS_W("Scripts.eval('6 * 7')")).AsInteger() == 42);
         REQUIRE(ncbAutoRegister::UnloadModule(TJS_W("windowEx.dll")));
         CHECK(runtime.evaluate(TJS_W("Scripts.eval")).AsObjectNoAddRef() ==
@@ -64,6 +64,56 @@ TEST_CASE("unloading windowEx restores the engine expression evaluator",
         CHECK(ttstr(runtime.evaluate(TJS_W("typeof Scripts.setEvalErrorLog"))) ==
               TJS_W("undefined"));
     }
+}
+
+TEST_CASE("windowEx can load dialogs without forcing a lazy input method",
+          "[plugin][startup][dialog]") {
+    WindowExRuntime runtime;
+    TVPScriptEngine->ExecScript(TJS_W(
+        "var inputRequests = 0;"
+        "property lazyInput { getter { ++global.inputRequests; throw 'optional input script'; } }"
+        "&System.inputString = &global.lazyInput;"
+        "class TestPad {}"
+        "property Pad { getter { Plugins.link('win32dialog.dll'); return global.TestPad; } }"));
+
+    REQUIRE(ncbAutoRegister::LoadModule(TJS_W("windowEx.dll")));
+    CHECK(runtime.evaluate(TJS_W("inputRequests")).AsInteger() == 0);
+    CHECK(runtime.evaluate(TJS_W("WIN32Dialog.inputBox instanceof 'Function'")).AsInteger() == 1);
+    CHECK(runtime.evaluate(TJS_W("Scripts.eval('answer',,,%[answer:42])")).AsInteger() == 42);
+    CHECK_THROWS(runtime.evaluate(TJS_W("System.inputString")));
+    CHECK(runtime.evaluate(TJS_W("inputRequests")).AsInteger() == 1);
+}
+
+TEST_CASE("dialog registration preserves a concrete host input callback",
+          "[plugin][startup][dialog]") {
+    WindowExRuntime runtime;
+    TVPScriptEngine->ExecScript(TJS_W(
+        "System.inputString = function(title, prompt, value) { return title + value; };"));
+    REQUIRE(ncbAutoRegister::LoadModule(TJS_W("win32dialog.dll")));
+    TVPScriptEngine->ExecScript(TJS_W(
+        "System.inputString = function(*) { throw 'recursive wrapper'; };"));
+    CHECK(ttstr(runtime.evaluate(TJS_W("WIN32Dialog.inputBox('Name:', '', 'A')"))) ==
+          TJS_W("Name:A"));
+}
+
+TEST_CASE("windowEx restores Scripts.eval after interrupted registration",
+          "[plugin][startup]") {
+    WindowExRuntime runtime;
+    TVPScriptEngine->ExecScript(TJS_W(
+        "Scripts.eval = function(*) { return this.value; } incontextof %[value:42];"
+        "property Pad { getter { throw 'optional pad script'; } }"));
+    const auto original = runtime.evaluate(TJS_W("Scripts.eval"));
+    REQUIRE_THROWS(ncbAutoRegister::LoadModule(TJS_W("windowEx.dll")));
+    CHECK(runtime.evaluate(TJS_W("Scripts.eval")).AsObjectNoAddRef() ==
+          original.AsObjectNoAddRef());
+    CHECK(runtime.evaluate(TJS_W("Scripts.eval('0')")).AsInteger() == 42);
+
+    TVPScriptEngine->ExecScript(TJS_W("delete global.Pad; class Pad {}"));
+    REQUIRE(ncbAutoRegister::LoadModule(TJS_W("windowEx.dll")));
+    CHECK(runtime.evaluate(TJS_W("Scripts.eval('0')")).AsInteger() == 42);
+    REQUIRE(ncbAutoRegister::UnloadModule(TJS_W("windowEx.dll")));
+    CHECK(runtime.evaluate(TJS_W("Scripts.eval")).AsObjectNoAddRef() ==
+          original.AsObjectNoAddRef());
 }
 
 TEST_CASE("startup unlink sweep keeps built-in classes until session teardown",

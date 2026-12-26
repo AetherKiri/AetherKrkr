@@ -620,6 +620,7 @@ namespace motion {
 
     void Player::skipToSync() {
         invokeNativeBackend("skip");
+        advanceTransforms(0.0, true);
         _layersDirty = true;
         for(auto &[label, state] : _runtime->timelines) {
             const auto controlIt = _runtime->activeMotion
@@ -724,9 +725,32 @@ namespace motion {
     }
 
     // --- Timeline/variable queries ---
+    void Player::scheduleTransform(TransformTrack &track, double &current,
+                                   double target, double duration, double ease) {
+        // libgame.so 5305CC -> 6646E0. Nonpositive time snaps immediately.
+        // Otherwise start at the displayed value unless queuing is enabled.
+        if(!(duration > 0.0) || !std::isfinite(duration)) {
+            track.reset();
+            current = target;
+            return;
+        }
+        if(!track) {
+            track = std::make_unique<VariableAnimatorState>();
+            track->currentValue = static_cast<float>(current);
+        } else if(!_emoteAnimatorFlag) {
+            track->active = false;
+            track->queue.clear();
+        }
+        track->queue.push_back({static_cast<float>(target),
+                                static_cast<float>(duration),
+                                variableEaseWeightLike_0x671228(ease)});
+    }
+
     void Player::setVariableResolvedWeightLike_0x671228(
         const std::string &key, double value, double transition,
         double easeWeight) {
+        if(_disabledVariableInputs.count(key))
+            return;
         _layersDirty = true;
         const auto *activeMotion = _runtime->activeMotion.get();
         const auto bindingIt = activeMotion
@@ -892,20 +916,27 @@ namespace motion {
                     return;
                 }
                 case 6: {
-                    if(bindingIt->second.role == "label") {
-                        eraseControllerAnimatorStateLike_0x671228(key);
-                        const double directValue =
-                            static_cast<double>(static_cast<int>(value));
-                        _variableValues[key] = directValue;
-                        ensureEvalResultSlotLike_0x686944(key) = directValue;
-                        _evalResultValues[key] = directValue;
-                        _emoteDirty = true;
-                        return;
-                    }
                     auto &state = _type6ControllerAnimators[key];
-                    ensureEvalResultSlotLike_0x686944(key);
-                    queueControllerLikeBinary(state, value, transition,
-                                              easeWeight);
+                    if(bindingIt->second.role == "label") {
+                        // Mouth shape is discrete and independent of the
+                        // animated speech level. Keep both in the serialized
+                        // controller state (libgame.so sub_674764).
+                        queueControllerLikeBinary(state, std::trunc(value),
+                                                  0.0, 1.0);
+                    } else {
+                        if(bindingIt->second.role == "talkLabel" &&
+                           transition <= 0.0 && !_nativeBackend) {
+                            auto [it, inserted] =
+                                _runtime->speechEnvelopes.try_emplace(key);
+                            if(inserted)
+                                it->second.displayed = value;
+                            it->second.pending = true;
+                        } else {
+                            _runtime->speechEnvelopes.erase(key);
+                        }
+                        queueControllerLikeBinary(state, value, transition,
+                                                  easeWeight);
+                    }
                     _emoteDirty = true;
                     return;
                 }
@@ -943,7 +974,7 @@ namespace motion {
     void Player::setVariable(ttstr label, double value, double transition,
                              double ease) {
         const auto key = detail::narrow(label);
-        if(key.empty()) {
+        if(key.empty() || (_nativeBackend && _disabledVariableInputs.count(key))) {
             return;
         }
 

@@ -40,6 +40,21 @@ namespace motion::detail {
         std::string role;
     };
 
+    // Eye and eyebrow frames lie on separate continuous intervals. A node
+    // joins equivalent poses on different intervals at zero animation cost.
+    struct ExpressionGraph {
+        using Segment = std::pair<float, float>;
+        std::vector<Segment> edges;
+        std::vector<std::vector<float>> nodes;
+
+        struct Route {
+            float start = 0, target = 0, length = 0;
+            std::vector<Segment> segments;
+            float sample(double fraction) const;
+        };
+        Route route(float start, float target) const;
+    };
+
     struct SelectorControlOption {
         std::string label;
         double offValue = 0.0;
@@ -263,6 +278,10 @@ namespace motion::detail {
         std::unordered_map<std::string, std::pair<double, double>> variableRanges;
         std::unordered_map<std::string, std::vector<VariableFrameInfo>> variableFrames;
         std::unordered_map<std::string, VariableControllerBinding> controllerBindings;
+        std::unordered_map<std::string, ExpressionGraph> expressionGraphs;
+        // Eye parameter interval, independent of the expression graph's
+        // other (smiling, surprised, etc.) branches.
+        std::unordered_map<std::string, std::pair<double, double>> blinkRanges;
         std::unordered_set<std::string> instantVariableLabels;
         std::unordered_map<std::string, SelectorControlBinding> selectorControls;
         std::vector<FixedControllerOutputBinding> fixedControllerOutputs;
@@ -284,7 +303,33 @@ namespace motion::detail {
         double height = 0.0;
     };
 
+    // Instantaneous, streamed speech samples can cross a discrete mouth
+    // cel boundary several times per syllable. Filter only the displayed
+    // aperture, in the same 60 Hz time units as the motion clock.
+    struct SpeechEnvelope {
+        // Stop filtering after a 100 ms gap between script updates.
+        static constexpr double idleFrames = 6.0;
+        double displayed = 0.0;
+        double elapsed = 0.0;
+        bool pending = false;
+
+        double advance(double target, double frames) {
+            if(frames <= 0.0)
+                return displayed;
+            elapsed = pending ? 0.0 : elapsed + frames;
+            pending = false;
+            // 40 ms attack and 100 ms release. A terminal zero from the
+            // script must close the mouth even if progress then stops.
+            const double tau = target > displayed ? 2.4 : 6.0;
+            displayed += (target - displayed) * -std::expm1(-frames / tau);
+            if(target == 0.0 || elapsed >= idleFrames)
+                displayed = target;
+            return displayed;
+        }
+    };
+
     struct PlayerRuntime {
+        std::unordered_map<std::string, SpeechEnvelope> speechEnvelopes;
         std::unordered_map<std::string, std::shared_ptr<MotionSnapshot>> motionsByKey;
         std::unordered_map<std::string, tTJSVariant> sourcesByKey;
         // A PSB-backed E-mote layer first asks the legacy source loader for an
@@ -630,8 +675,11 @@ namespace motion::detail {
         std::vector<PreparedRenderItem> preparedRenderItems;  // player+936/944
         // Parent motion players propagate a large shared variable table to
         // every nested E-mote part. Remember the last inherited values so an
-        // unchanged input does not dirty the entire child model again.
+        // unchanged input does not dirty the entire child model again. These
+        // belong to the parent node and survive a child snapshot load during
+        // the same evaluation, after the parent has supplied the pose.
         std::unordered_map<std::string, double> inheritedVariableInputs;
+        std::unordered_map<std::string, ExpressionGraph::Route> expressionRoutes;
         // Layer evaluation overlays persistent, evaluated and inherited
         // variables on every tick. Retain the union's nodes between ticks so
         // stable E-mote variable tables update values in place instead of
@@ -723,7 +771,7 @@ namespace motion::detail {
             lastD3DRasterPublishUs = 0;
             nativeBackendGpuFrameLifetime.reset();
             nativeBackendGpuFrameCount = 0;
-            inheritedVariableInputs.clear();
+            expressionRoutes.clear();
             effectiveVariableScratch.clear();
             effectiveVariableScratchGeneration = 0;
             preparedRenderItems.clear();

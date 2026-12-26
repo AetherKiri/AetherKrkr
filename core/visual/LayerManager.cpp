@@ -1552,6 +1552,10 @@ void tTVPLayerManager::PrimaryDoubleClick(tjs_int x, tjs_int y) {
 void tTVPLayerManager::PrimaryMouseDown(tjs_int x, tjs_int y,
                                         tTVPMouseButton mb, tjs_uint32 flags) {
     if(mb == mbLeft) {
+        // A modal confirmation may have consumed the previous release
+        // while the script rebuilt the page. Start a fresh hit test.
+        if(LeftPointerGestureActive && IsLeftPointerGestureTarget(CaptureOwner))
+            ReleaseCapture();
         LeftPointerGestureActive = true;
         LeftPointerDownOwner.Clear();
     }
@@ -1584,11 +1588,16 @@ void tTVPLayerManager::PrimaryMouseDown(tjs_int x, tjs_int y,
     }
     if(l) {
         l->FromPrimaryCoordinates(x, y);
+        // A load button can dismiss its entire page synchronously and drop
+        // the pending mouse-up. Do not capture the now hidden button and
+        // send subsequent presses back to the same save slot.
+        tTJSVariant down_owner(l->GetOwnerNoAddRef());
         ReleaseCaptureCalled = false;
         l->FireMouseDown(x, y, mb, flags);
-        bool no_capture = ReleaseCaptureCalled;
+        const bool no_capture = ReleaseCaptureCalled || l->GetManager() != this ||
+            !l->GetNodeVisible() || !l->GetNodeEnabled();
 
-        if(CaptureOwner != l) {
+        if(CaptureOwner != l || no_capture) {
             ReleaseCapture();
 
             if(!no_capture) {
@@ -1782,9 +1791,12 @@ void tTVPLayerManager::PrimaryTouchDown(tjs_real x, tjs_real y, tjs_real cx,
     tTJSNI_BaseLayer *l = GetMostFrontChildAt(ix, iy);
     if(l) {
         l->FromPrimaryCoordinates(x, y);
+        tTJSVariant down_owner(l->GetOwnerNoAddRef());
         ReleaseTouchCaptureIDMark = (tjs_int64)id;
         l->FireTouchDown(x, y, cx, cy, id);
-        if(ReleaseTouchCaptureIDMark == (tjs_int64)id) {
+        if(ReleaseTouchCaptureIDMark == (tjs_int64)id &&
+           l->GetManager() == this && l->GetNodeVisible() &&
+           l->GetNodeEnabled()) {
             SetTouchCapture(id, l);
         }
     }

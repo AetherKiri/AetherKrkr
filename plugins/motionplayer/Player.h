@@ -164,6 +164,7 @@ namespace motion {
         // breathing and physics) keep allplaying true solely so they continue
         // to receive progress ticks.
         bool getEmoteAnimating() const;
+        double getEmoteScale() const { return _emoteScaleState.value; }
 
         void setSyncWaiting(bool v) { _syncWaiting = v; }
         bool getSyncWaiting() const { return _syncWaiting; }
@@ -557,6 +558,10 @@ namespace motion {
         int cyclicMotionDepth() const;
         Player *findLayerNodeForQuery(const std::string &key,
                                       int &nodeIndex);
+        void clearVariableKeys() {
+            _variableKeys.Clear();
+            _disabledVariableInputs.clear();
+        }
         void syncVariableKeysFromActiveMotion();
         void syncSelectorControlsLike_0x670D1C();
         const detail::TimelineState *primaryTimelineStateLike_0x66F80C() const;
@@ -683,7 +688,9 @@ namespace motion {
         int _processedMeshVerticesNum = 0;
         bool _queuing = false;
         bool _directEdit = false;
-        bool _selectorEnabled = false;
+        // libgame.so initializes the selector flag at player+1160 to one.
+        bool _selectorEnabled = true;
+        std::unordered_set<std::string> _disabledVariableInputs;
         tTJSVariant _variableKeys;
         bool _allplaying = false;
         bool _syncWaiting = false;
@@ -851,16 +858,24 @@ namespace motion {
         // node evaluation deferred and coalesced instead of rebuilding the
         // complete composed motion tree for each individual setter.
         bool _layersDirty = true;
+        // The wrapper has independent position, scale and rotation tracks.
+        // Keep idle players free of per-component request queues.
+        using TransformTrack = std::unique_ptr<VariableAnimatorState>;
+        void scheduleTransform(TransformTrack &track, double &current,
+                               double target, double duration, double ease);
+        void advanceTransforms(double frames, bool finish = false);
         struct EmoteCoordState {
             double x = 0.0;
             double y = 0.0;
             double transition = 0.0;
             double ease = 0.0;
+            TransformTrack xTrack, yTrack;
         } _emoteCoordState;
         struct EmoteScalarAnimatorState {
             double value = 0.0;
             double transition = 0.0;
             double ease = 0.0;
+            TransformTrack track = nullptr;
         } _emoteRotState;
         EmoteScalarAnimatorState _emoteScaleState{1.0, 0.0, 0.0};
         struct EmoteColorState {

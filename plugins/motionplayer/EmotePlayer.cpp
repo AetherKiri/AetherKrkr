@@ -979,7 +979,7 @@ namespace motion {
         // Use local coordinate state for AABB test.
         // Aligned to libkrkr2.so sub_690DF0: supports circle/rect/quad;
         // we use AABB approximation for now.
-        const double scale = static_cast<double>(_baseScale * _userScale);
+        const double scale = _player.getEmoteScale();
         const double width = _player.getActiveMotionWidth();
         const double height = _player.getActiveMotionHeight();
         if(width <= 0.0 || height <= 0.0) {
@@ -988,8 +988,9 @@ namespace motion {
 
         const auto scaledWidth = width * scale;
         const auto scaledHeight = height * scale;
-        return x >= _coordX && x <= (_coordX + scaledWidth) &&
-               y >= _coordY && y <= (_coordY + scaledHeight);
+        const double left = _player.getX(), top = _player.getY();
+        return x >= left && x <= left + scaledWidth &&
+               y >= top && y <= top + scaledHeight;
     }
 
     bool EmotePlayer::contains(ttstr label, double x, double y) {

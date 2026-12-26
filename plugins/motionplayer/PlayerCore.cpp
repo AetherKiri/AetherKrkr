@@ -182,6 +182,34 @@ namespace {
         return value;
     }
 
+    // Old pose transfers started the entire demo catalogue in parallel.
+    // Subsequent transfers could truncate it at the TJS Array member count
+    // (26), dropping the actual idle loop. Only repair this synchronized,
+    // catalogue-ordered batch; individual sample requests are valid.
+    size_t legacyDemoBatchSize(const motion::detail::PlayerRuntime &runtime) {
+        const auto &catalogue = runtime.activeMotion->mainTimelineLabels;
+        const auto &playing = runtime.playingTimelineLabels;
+        constexpr size_t oldArrayMemberCount = 26;
+        if(catalogue.size() < oldArrayMemberCount ||
+           playing.size() < oldArrayMemberCount) {
+            return 0;
+        }
+
+        const double time = runtime.timelines.at(playing.front()).currentTime;
+        size_t index = 0;
+        for(; index < catalogue.size() && index < playing.size(); ++index) {
+            const auto &label = playing[index];
+            const auto &state = runtime.timelines.at(label);
+            if(label != catalogue[index] || label.compare(0, 7, "sample_") != 0 ||
+               state.flags != motion::TimelinePlayFlagParallel ||
+               state.currentTime != time || state.blendRatio != 1.0 ||
+               state.blendAnimator.active || state.blendAutoStop) {
+                break;
+            }
+        }
+        return index == oldArrayMemberCount || index == catalogue.size() ? index : 0;
+    }
+
     std::uint32_t swapPackedRbLike_0x6CD710(std::uint32_t packedColor) {
         return (packedColor & 0xFF00FF00u) |
             ((packedColor >> 16) & 0xFFu) |
@@ -318,6 +346,8 @@ namespace motion {
         _type4ControllerAnimators.erase(label);
         _type5ControllerAnimators.erase(label);
         _type6ControllerAnimators.erase(label);
+        if(_runtime)
+            _runtime->speechEnvelopes.erase(label);
         _type7ControllerAnimators.erase(label);
         _type8ControllerAnimators.erase(label);
     }
@@ -326,6 +356,8 @@ namespace motion {
         _type4ControllerAnimators.clear();
         _type5ControllerAnimators.clear();
         _type6ControllerAnimators.clear();
+        if(_runtime)
+            _runtime->speechEnvelopes.clear();
         _type7ControllerAnimators.clear();
         _type8ControllerAnimators.clear();
     }
@@ -335,7 +367,7 @@ namespace motion {
             return;
         }
         _selectorEnabled = v;
-        syncSelectorControlsLike_0x670D1C();
+        syncVariableKeysFromActiveMotion();
     }
 
     tjs_int Player::getColorWeight() const {
@@ -455,6 +487,10 @@ namespace motion {
     }
 
     bool Player::getEmoteAnimating() const {
+        if(_emoteCoordState.xTrack || _emoteCoordState.yTrack ||
+           _emoteScaleState.track || _emoteRotState.track) {
+            return true;
+        }
         // libgame.so sub_671378 does not read Player+0x44b (allplaying) and it
         // does not treat a playing timeline as blocking by itself. It first
         // collects the controller tracks owned by active timelines, then skips
@@ -935,7 +971,7 @@ namespace motion {
         _runtime->yuzuPresentationTranslateX = 0.0f;
         _runtime->yuzuPresentationTranslateY = 0.0f;
         _runtime->drawAffineMatrix = { 1.0, 0.0, 0.0, 1.0, 0.0, 0.0 };
-        _variableKeys.Clear();
+        clearVariableKeys();
         _variableValues.clear();
         _variableAnimators.clear();
         clearControllerAnimatorStateLike_0x671228();
@@ -1067,7 +1103,7 @@ namespace motion {
         _runtime->yuzuPresentationTranslateX = 0.0f;
         _runtime->yuzuPresentationTranslateY = 0.0f;
         _runtime->drawAffineMatrix = { 1.0, 0.0, 0.0, 1.0, 0.0, 0.0 };
-        _variableKeys.Clear();
+        clearVariableKeys();
         _variableValues.clear();
         _variableAnimators.clear();
         clearControllerAnimatorStateLike_0x671228();
@@ -1137,7 +1173,7 @@ namespace motion {
         self->_runtime->yuzuPresentationTranslateX = 0.0f;
         self->_runtime->yuzuPresentationTranslateY = 0.0f;
         self->_runtime->drawAffineMatrix = { 1.0, 0.0, 0.0, 1.0, 0.0, 0.0 };
-        self->_variableKeys.Clear();
+        self->clearVariableKeys();
         self->_variableValues.clear();
         self->ensureMotionLoaded();
 
@@ -1204,19 +1240,42 @@ namespace motion {
     }
 
     void Player::syncVariableKeysFromActiveMotion() {
+        _disabledVariableInputs.clear();
         if(!_runtime->activeMotion) {
             _variableKeys = detail::makeArray({});
             return;
         }
 
-        _variableKeys = detail::makeArray(
-            detail::stringsToVariants(_runtime->activeMotion->variableLabels));
+        // sub_66ACDC binds each selector option to its transition controller
+        // and disables direct writes to that controller. sub_66E0FC exposes
+        // either the selector or its individual options to scripts.
+        const auto &model = *_runtime->activeMotion;
+        for(const auto &[label, selector] : model.selectorControls) {
+            if(_selectorEnabled) {
+                for(const auto &option : selector.options)
+                    _disabledVariableInputs.insert(option.label);
+            } else {
+                _disabledVariableInputs.insert(label);
+            }
+        }
+        std::vector<tTJSVariant> keys;
+        keys.reserve(model.variableLabels.size());
+        for(const auto &label : model.variableLabels) {
+            if(!_disabledVariableInputs.count(label))
+                keys.emplace_back(detail::widen(label));
+        }
+        _variableKeys = detail::makeArray(keys);
         syncSelectorControlsLike_0x670D1C();
     }
 
     void Player::syncSelectorControlsLike_0x670D1C() {
         const auto *activeMotion = _runtime->activeMotion.get();
-        if(!activeMotion) {
+        if(!activeMotion)
+            return;
+        // Parts of the same model inherit the already evaluated fades.
+        // Do not create another set of option animators for each part.
+        if(_motionParentPlayer &&
+           _motionParentPlayer->_runtime->activeMotion.get() == activeMotion) {
             return;
         }
 
@@ -1554,7 +1613,8 @@ namespace motion {
         };
 
         const auto serializeAnimatorBucket =
-            [&serializeAnimator](const auto &bucket) {
+            [&serializeAnimator](const auto &bucket,
+                                 std::vector<tTJSVariant> result = {}) {
                 std::vector<std::string> labels;
                 labels.reserve(bucket.size());
                 for(const auto &[label, state] : bucket) {
@@ -1562,8 +1622,7 @@ namespace motion {
                 }
                 std::sort(labels.begin(), labels.end());
 
-                std::vector<tTJSVariant> result;
-                result.reserve(labels.size());
+                result.reserve(result.size() + labels.size());
                 for(const auto &label : labels) {
                     const auto &state = bucket.at(label);
                     result.push_back(detail::makeDictionary({
@@ -1671,15 +1730,23 @@ namespace motion {
             }));
         }
 
+        // Old saves contain only the sampled transform and the last request's
+        // timing metadata. Only a live track carries a resumable transition.
+        const auto saveTrack = [&](const TransformTrack &track) {
+            return track ? serializeAnimator(*track) : tTJSVariant();
+        };
         const auto base = detail::makeDictionary({
             { "c", detail::makeDictionary({
                   { "x", _emoteCoordState.x },
                   { "y", _emoteCoordState.y },
+                  { "xCtrl", saveTrack(_emoteCoordState.xTrack) },
+                  { "yCtrl", saveTrack(_emoteCoordState.yTrack) },
                   { "transition", _emoteCoordState.transition },
                   { "ease", _emoteCoordState.ease },
               }) },
             { "scale", detail::makeDictionary({
                   { "value", _emoteScaleState.value },
+                  { "ctrl", saveTrack(_emoteScaleState.track) },
                   { "transition", _emoteScaleState.transition },
                   { "ease", _emoteScaleState.ease },
               }) },
@@ -1691,6 +1758,7 @@ namespace motion {
               }) },
             { "r", detail::makeDictionary({
                   { "value", _emoteRotState.value },
+                  { "ctrl", saveTrack(_emoteRotState.track) },
                   { "transition", _emoteRotState.transition },
                   { "ease", _emoteRotState.ease },
               }) },
@@ -1709,6 +1777,10 @@ namespace motion {
             extension->serializeControlState(
                 *this, eye, bust, hair, parts);
         }
+        // Without the blink extension the expression controller still
+        // owns the in-flight eye pose, just like the eyebrow controller.
+        if(!_type4ControllerAnimators.empty() && !getObjectCount(eye))
+            eye = serializeAnimatorBucket(_type4ControllerAnimators);
         const auto physics = detail::makeDictionary({
             { "bust", bust },
             { "h", hair },
@@ -1727,6 +1799,21 @@ namespace motion {
               }) },
         });
 
+        // libgame.so sub_665950 reads the selected index from "s". Keep it
+        // ahead of the per-option curves so restoring an in-flight fade can
+        // resume at its saved phase after initializing the selection.
+        std::vector<tTJSVariant> selections;
+        if(_selectorEnabled && _runtime->activeMotion) {
+            for(const auto &[label, _] : _runtime->activeMotion->selectorControls) {
+                const auto it = _variableValues.find(label);
+                if(it != _variableValues.end()) {
+                    selections.push_back(detail::makeDictionary({
+                        { "label", detail::widen(label) },
+                        { "value", it->second },
+                    }));
+                }
+            }
+        }
         const auto legacyTimelines = getPlayingTimelineInfoList();
 
         return detail::makeDictionary({
@@ -1736,7 +1823,8 @@ namespace motion {
             { "eyebrow", serializeAnimatorBucket(_type5ControllerAnimators) },
             { "m", serializeAnimatorBucket(_type6ControllerAnimators) },
             { "transition", serializeAnimatorBucket(_type7ControllerAnimators) },
-            { "s", serializeAnimatorBucket(_type8ControllerAnimators) },
+            { "s", serializeAnimatorBucket(_type8ControllerAnimators,
+                                           std::move(selections)) },
             { "base", base },
             { "o", outerForces },
             // Aether extension: native serialization does not retain every
@@ -1770,6 +1858,7 @@ namespace motion {
             return;
         }
 
+        _runtime->speechEnvelopes.clear();
         tTJSVariant value;
         if(restoreMotion && getObjectProperty(data, TJS_W("chara"), value) &&
            value.Type() != tvtVoid) {
@@ -1886,14 +1975,23 @@ namespace motion {
             }
         };
 
-        const auto restoreAnimatorBucket = [&restoreVariableAnimator](
-                                               const tTJSVariant &array,
-                                               auto &bucket) {
+        const auto restoreAnimatorBucket =
+            [this, &readNumber, &restoreVariableAnimator](
+                const tTJSVariant &array, auto &bucket) {
             if(array.Type() != tvtObject ||
                array.AsObjectNoAddRef() == nullptr) {
                 return;
             }
-            bucket.clear();
+            const bool selector = &bucket == &_type8ControllerAnimators;
+            if(selector) {
+                if(!_selectorEnabled)
+                    return;
+                // A transferred pose can omit options present on this model.
+                // Initialize those to their authored defaults.
+                syncSelectorControlsLike_0x670D1C();
+            } else {
+                bucket.clear();
+            }
             const auto count = getObjectCount(array);
             for(tjs_int index = 0; index < count; ++index) {
                 tTJSVariant item;
@@ -1907,12 +2005,38 @@ namespace motion {
                     continue;
                 }
                 const auto label = detail::narrow(labelValue);
+                // Old saves may carry two conflicting fades for the same
+                // part. The active selector owns its outputs even on frame 0.
+                if(selector && !_disabledVariableInputs.count(label)) {
+                    double selected = 0;
+                    if(_runtime->activeMotion &&
+                       _runtime->activeMotion->selectorControls.count(label) &&
+                       readNumber(item, TJS_W("value"), selected))
+                        setVariable(detail::widen(label), selected);
+                    continue;
+                }
+                if(&bucket == &_type7ControllerAnimators &&
+                   _disabledVariableInputs.count(label)) {
+                    continue;
+                }
                 tTJSVariant animator;
                 if(!getObjectProperty(item, TJS_W("animator"), animator) ||
                    animator.Type() != tvtObject) {
-                    animator = item;
+                    // The blink extension stores the expression under rq
+                    // and the blink phase in the enclosing record.
+                    if(&bucket == &_type4ControllerAnimators) {
+                        if(!getObjectProperty(item, TJS_W("rq"), animator) ||
+                           animator.Type() != tvtObject)
+                            continue;
+                    } else {
+                        animator = item;
+                    }
                 }
-                restoreVariableAnimator(animator, bucket[label]);
+                auto &state = bucket[label];
+                restoreVariableAnimator(animator, state);
+                // The first draw after load can be progress(0).
+                _variableValues[label] = state.currentValue;
+                ensureEvalResultSlotLike_0x686944(label) = state.currentValue;
             }
         };
 
@@ -1946,10 +2070,20 @@ namespace motion {
 
         tTJSVariant serializedEye;
         getObjectProperty(data, TJS_W("eye"), serializedEye);
+        restoreAnimatorBucket(serializedEye, _type4ControllerAnimators);
 
         if(getObjectProperty(data, TJS_W("base"), value) &&
            value.Type() == tvtObject) {
             tTJSVariant component;
+            const auto restoreTrack = [&](const tjs_char *key, TransformTrack &track) {
+                track.reset();
+                tTJSVariant saved;
+                if(!getObjectProperty(component, key, saved) || saved.Type() != tvtObject)
+                    return;
+                auto state = std::make_unique<VariableAnimatorState>();
+                restoreVariableAnimator(saved, *state);
+                if(state->active || !state->queue.empty()) track = std::move(state);
+            };
             if(getObjectProperty(value, TJS_W("c"), component) &&
                component.Type() == tvtObject) {
                 readNumber(component, TJS_W("x"), _emoteCoordState.x);
@@ -1957,6 +2091,8 @@ namespace motion {
                 readNumber(component, TJS_W("transition"),
                            _emoteCoordState.transition);
                 readNumber(component, TJS_W("ease"), _emoteCoordState.ease);
+                restoreTrack(TJS_W("xCtrl"), _emoteCoordState.xTrack);
+                restoreTrack(TJS_W("yCtrl"), _emoteCoordState.yTrack);
                 setX(_emoteCoordState.x);
                 setY(_emoteCoordState.y);
             }
@@ -1967,6 +2103,7 @@ namespace motion {
                 readNumber(component, TJS_W("transition"),
                            _emoteScaleState.transition);
                 readNumber(component, TJS_W("ease"), _emoteScaleState.ease);
+                restoreTrack(TJS_W("ctrl"), _emoteScaleState.track);
                 if(LOGGER &&
                    std::getenv("AETHERKIRI_EMOTE_AFFINE_TRACE") &&
                    std::fabs(previousScale - _emoteScaleState.value) > 1e-7) {
@@ -1985,6 +2122,7 @@ namespace motion {
                 readNumber(component, TJS_W("transition"),
                            _emoteRotState.transition);
                 readNumber(component, TJS_W("ease"), _emoteRotState.ease);
+                restoreTrack(TJS_W("ctrl"), _emoteRotState.track);
                 _rotateAngle = _emoteRotState.value;
             }
             if(getObjectProperty(value, TJS_W("color"), component) &&
@@ -2079,7 +2217,6 @@ namespace motion {
                 serializedHair, serializedParts);
         }
 
-        bool restoredTimelines = false;
         tTJSVariant serializedTimelines;
         bool hasSerializedTimelines =
             getObjectProperty(data, TJS_W("t"), serializedTimelines) &&
@@ -2098,7 +2235,20 @@ namespace motion {
                 detail::primeTimelineStates(_runtime->timelines,
                                             *_runtime->activeMotion);
             }
-            _runtime->playingTimelineLabels.clear();
+            // sub_675834 replaces the control list, including when it is
+            // empty. A model clip selected by play() is separate from those
+            // controls and must survive a pose transfer across models.
+            const auto *model = _runtime->activeMotion.get();
+            const auto root = detail::narrow(_motionKey);
+            const bool keepRoot = model && !restoreMotion &&
+                getTimelinePlaying(_motionKey) &&
+                !exactMotionBackendTimelineFlags(root, model->mainTimelineLabels,
+                                                  model->diffTimelineLabels);
+            auto &playing = _runtime->playingTimelineLabels;
+            for(auto &[label, state] : _runtime->timelines) {
+                state.playing = false;
+            }
+            playing.clear();
 
             const auto count = getObjectCount(serializedTimelines);
             for(tjs_int index = 0; index < count; ++index) {
@@ -2121,11 +2271,11 @@ namespace motion {
                     continue;
                 }
 
-                restoredTimelines = true;
-                it->second.playing = true;
-                _runtime->playingTimelineLabels.push_back(key);
+                if(!it->second.playing) {
+                    it->second.playing = true;
+                    playing.push_back(key);
+                }
                 it->second.controlInitialized = false;
-                it->second.controlLastAppliedTime = it->second.currentTime;
                 it->second.controlFrameCursor.clear();
                 it->second.controlTrackValues.clear();
                 it->second.controlTrackAnimators.clear();
@@ -2144,6 +2294,8 @@ namespace motion {
                    currentTimeValue.Type() != tvtVoid) {
                     it->second.currentTime = currentTimeValue.AsReal();
                 }
+
+                it->second.controlLastAppliedTime = it->second.currentTime;
 
                 tTJSVariant blendRatioValue;
                 if(getObjectProperty(item, TJS_W("blendRatio"), blendRatioValue) &&
@@ -2207,22 +2359,32 @@ namespace motion {
                 }
                 readBool(item, TJS_W("s"), it->second.blendAutoStop);
             }
+
+            tTJSVariant legacy;
+            if(model && getObjectProperty(data, TJS_W("timelines"), legacy) &&
+               legacy.Type() == tvtObject) {
+                const auto demos = legacyDemoBatchSize(*_runtime);
+                if(demos) {
+                    for(size_t i = 0; i < demos; ++i) {
+                        _runtime->timelines.at(playing[i]).playing = false;
+                    }
+                    playing.erase(playing.begin(), playing.begin() + demos);
+                    const auto idle = preferredMotionBackendIdleTimeline(
+                        model->diffTimelineLabels);
+                    if(playing.empty() && !idle.empty()) {
+                        playTimeline(detail::widen(idle),
+                                     TimelinePlayFlagParallel |
+                                         TimelinePlayFlagDifference);
+                    }
+                }
+            }
+            if(keepRoot && !_runtime->timelines.at(root).playing) {
+                _runtime->timelines.at(root).playing = true;
+                playing.insert(playing.begin(), root);
+            }
         }
 
-        if(!restoredTimelines && ensureMotionLoaded()) {
-            if(_runtime->timelines.empty()) {
-                detail::primeTimelineStates(_runtime->timelines,
-                                            *_runtime->activeMotion);
-            }
-            const auto &primary = !_runtime->activeMotion->mainTimelineLabels.empty()
-                ? _runtime->activeMotion->mainTimelineLabels
-                : _runtime->activeMotion->diffTimelineLabels;
-            for(const auto &label : primary) {
-                playTimeline(detail::widen(label), PlayFlagForce);
-            }
-        }
-
-        if(restoredTimelines && _nativeBackend && _runtime->activeMotion) {
+        if(hasSerializedTimelines && _nativeBackend && _runtime->activeMotion) {
             const auto nativeTimelineLabels = [this](
                 const char *countMethod, const char *labelMethod) {
                 std::vector<MotionBackendValue> countResults;
@@ -2290,7 +2452,7 @@ namespace motion {
             // never received PlayTimeline.  The script therefore skipped its
             // own restart and the visible model froze after its initial pose.
             // Rebuild the native timeline set from restored state atomically.
-            if(!nativeTimelines.empty()) {
+            if(!mainLabels.empty() || !diffLabels.empty()) {
                 invokeNativeBackend(
                     "stoptimeline", {MotionBackendValue::String({})});
                 for(const auto &timeline : nativeTimelines) {
@@ -2374,16 +2536,18 @@ namespace motion {
         _emoteDirty = true;
     }
 
-    // Aligned to libkrkr2.so D3DEmotePlayer_setCoord (0x5301EC):
-    // store the coord animator payload on Player and keep root x/y in sync.
+    // D3DEmotePlayer and Motion.EmotePlayer share the same root animator.
     void Player::setEmoteCoord(double x, double y, double transition,
                                double ease) {
-        _emoteCoordState.x = x;
-        _emoteCoordState.y = y;
-        _emoteCoordState.transition = transition;
-        _emoteCoordState.ease = ease;
-        setX(x);
-        setY(y);
+        auto &coord = _emoteCoordState;
+        coord.transition = transition;
+        coord.ease = ease;
+        scheduleTransform(coord.xTrack, coord.x, x, transition, ease);
+        scheduleTransform(coord.yTrack, coord.y, y, transition, ease);
+        if(!coord.xTrack) {
+            setX(coord.x);
+            setY(coord.y);
+        }
         invokeNativeBackend(
             "setcoord", { MotionBackendValue::Number(x),
                            MotionBackendValue::Number(y),
@@ -2397,7 +2561,8 @@ namespace motion {
     // scalar plus transition/ease to the inner Player scale animator.
     void Player::setEmoteScale(double scale, double transition, double ease) {
         const double previousScale = _emoteScaleState.value;
-        _emoteScaleState.value = scale;
+        scheduleTransform(_emoteScaleState.track, _emoteScaleState.value,
+                          scale, transition, ease);
         _emoteScaleState.transition = transition;
         _emoteScaleState.ease = ease;
         _emoteDirty = true;
@@ -2422,8 +2587,9 @@ namespace motion {
     // read player+1161, set player+1162=1, then forward rot/transition/ease
     // to the Player rot animator sink.
     void Player::setRotate(double rot, double transition, double ease) {
-        _rotateAngle = rot;
-        _emoteRotState.value = rot;
+        scheduleTransform(_emoteRotState.track, _emoteRotState.value,
+                          rot, transition, ease);
+        _rotateAngle = _emoteRotState.value;
         _emoteRotState.transition = transition;
         _emoteRotState.ease = ease;
         _emoteDirty = true;

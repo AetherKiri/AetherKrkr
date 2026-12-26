@@ -94,6 +94,27 @@ void TVPFireOnApplicationActivateEvent(bool activate_or_deactivate) {
 //---------------------------------------------------------------------------
 tjs_uint32 tTJSNC_System::ClassID = -1;
 
+tjs_error tTJSNC_System::InputString(tTJSVariant *result, tjs_int numparams,
+                                     tTJSVariant **param, iTJSDispatch2 *) {
+    if(numparams < 3)
+        return TJS_E_BADPARAMCOUNT;
+
+    ttstr value = *param[2];
+    ttstr caption = *param[0], prompt = *param[1];
+    auto *locale = LocaleConfigManager::GetInstance();
+    const std::vector<ttstr> buttons = { locale->GetText("msgbox_ok"),
+                                         locale->GetText("cancel") };
+    const int choice = TVPShowSimpleInputBox(value, caption, prompt, buttons);
+    if(result) {
+        if(choice == 0)
+            *result = value;
+        else
+            result->Clear();
+    }
+    return TJS_S_OK;
+}
+
+//---------------------------------------------------------------------------
 tTJSNC_System::tTJSNC_System() : inherited(TJS_W("System")) {
     // registration of native members
 
@@ -137,33 +158,7 @@ tTJSNC_System::tTJSNC_System() : inherited(TJS_W("System")) {
     TJS_END_NATIVE_STATIC_METHOD_DECL(/*func. name*/ exit)
     //----------------------------------------------------------------------
     TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/ inputString) {
-        if(numparams < 3)
-            return TJS_E_BADPARAMCOUNT;
-
-        ttstr value = *param[2];
-
-        //	bool b = TVPInputQuery(*param[0], *param[1], value);
-
-        ttstr caption = *param[0], prompt = *param[1];
-        // this shows a dialog box which let user to input a string.
-        // return false if the user selects "cancel", otherwise return
-        // true. implement in each platform.
-        std::vector<ttstr> btns;
-        btns.emplace_back(
-            LocaleConfigManager::GetInstance()->GetText("msgbox_ok"));
-        btns.emplace_back(
-            LocaleConfigManager::GetInstance()->GetText("cancel"));
-        int ret = TVPShowSimpleInputBox(value, caption, prompt, btns);
-        bool b = ret == 0; // the left button clicked
-
-        if(result) {
-            if(b)
-                *result = value;
-            else
-                result->Clear();
-        }
-
-        return TJS_S_OK;
+        return tTJSNC_System::InputString(result, numparams, param, objthis);
     }
     TJS_END_NATIVE_STATIC_METHOD_DECL(/*func. name*/ inputString)
     //---------------------------------------------------------------------------

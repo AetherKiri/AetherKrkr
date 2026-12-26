@@ -23,6 +23,8 @@ public:
     tTJSNC_System();
 
     static tjs_uint32 ClassID;
+    static tjs_error InputString(tTJSVariant *result, tjs_int numparams,
+                                 tTJSVariant **param, iTJSDispatch2 *objthis);
 
 protected:
     tTJSNativeInstance *CreateNativeInstance() override;

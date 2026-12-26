@@ -1,6 +1,9 @@
 #include "ncbind.hpp"
 #include <algorithm>
+#include <array>
 #include <cstdlib>
+#include <memory>
+#include <new>
 
 #define NCB_MODULE_NAME TJS_W("getSample.dll")
 //------------------------------------------------------------------------------------------------
@@ -14,31 +17,43 @@
  */
 tjs_error getSample(tTJSVariant *result, tjs_int numparams, tTJSVariant **param,
                     iTJSDispatch2 *objthis) {
-    tjs_error ret = TJS_S_OK;
-    tjs_int n = numparams > 0 ? (tjs_int)*param[0] : 100;
-    if(n > 0 && result) {
-        short *buf = (short *)malloc(n * sizeof(*buf));
-        if(buf) {
-            tTJSVariant buffer = (tTVInteger)buf;
-            tTJSVariant numsamples = n;
-            tTJSVariant channel = 1;
-            tTJSVariant *p[3] = { &buffer, &numsamples, &channel };
-            if(TJS_SUCCEEDED(ret = objthis->FuncCall(0, TJS_W("getVisBuffer"),
-                                                     nullptr, nullptr, 3, p,
-                                                     objthis))) {
-                int c = 0;
-                int sum = 0;
-                for(int i = 0; i < n; i++) {
-                    if(buf[i] >= 0) {
-                        sum += buf[i];
-                        c++;
-                    }
-                }
-                *result = c > 0 ? sum / c : 0;
-            }
-            free(buf);
+    if(!result)
+        return TJS_S_OK;
+    const tjs_int n = numparams > 0 ? (tjs_int)*param[0] : 100;
+    *result = 0;
+    if(n <= 0)
+        return TJS_S_OK;
+
+    // The usual voice callback requests 25 or 100 samples every frame.
+    std::array<tjs_int16, 100> local{};
+    std::unique_ptr<tjs_int16[]> large;
+    if(n > static_cast<tjs_int>(local.size())) {
+        large.reset(new(std::nothrow) tjs_int16[n]);
+        if(!large)
+            return TJS_E_FAIL;
+    }
+    auto *buf = large ? large.get() : local.data();
+    tTJSVariant buffer = (tTVInteger)buf, numsamples = n, channel = 1;
+    tTJSVariant *p[3] = { &buffer, &numsamples, &channel };
+    tTJSVariant read(0);
+    const auto ret = objthis->FuncCall(0, TJS_W("getVisBuffer"), nullptr,
+                                      &read, 3, p, objthis);
+    if(TJS_FAILED(ret))
+        return ret;
+
+    // A successful dispatch can still deliver no PCM during startup,
+    // underrun or end of playback. Never count the unwritten buffer tail.
+    const tjs_int count = std::min(n, static_cast<tjs_int>(read));
+    tjs_int positives = 0;
+    tjs_int64 sum = 0;
+    for(tjs_int i = 0; i < count; ++i) {
+        if(buf[i] >= 0) {
+            sum += buf[i];
+            ++positives;
         }
     }
+    if(positives)
+        *result = sum / positives;
     return ret;
 }
 

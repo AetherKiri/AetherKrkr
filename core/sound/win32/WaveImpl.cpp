@@ -3543,7 +3543,9 @@ void tTJSNI_WaveSoundBuffer::ResetVisBuffer() {
 
     DeallocateVisBuffer();
 
-    VisBuffer = new tjs_uint8[BufferBytes];
+    // Scripts may enable visualization after audio has already been queued.
+    // Unwritten regions must be silent until the decoder fills them.
+    VisBuffer = new tjs_uint8[BufferBytes]();
     UseVisBuffer = true;
 }
 
@@ -3584,54 +3586,30 @@ tjs_int tTJSNI_WaveSoundBuffer::GetVisBuffer(tjs_int16 *dest,
                                              tjs_int numsamples,
                                              tjs_int channels,
                                              tjs_int aheadsamples) {
-    // read visualization buffer samples
-    if(!UseVisBuffer)
-        return 0;
-    if(!VisBuffer)
-        return 0;
-    if(!Decoder)
-        return 0;
-    if(!SoundBuffer)
-        return 0;
-    if(!DSBufferPlaying || !BufferPlaying)
+    // Keep the ring alive while copying, including across a reset on stop.
+    tTJSCriticalSectionHolder holder(BufferCS);
+    if(!dest || numsamples <= 0 || !UseVisBuffer || !VisBuffer ||
+       !Decoder || !SoundBuffer || !DSBufferPlaying || !BufferPlaying)
         return 0;
 
-    if(channels != InputFormat.Channels && channels != 1)
+    if(!InputFormat.Channels || !InputFormat.BytesPerSample ||
+       (channels != InputFormat.Channels && channels != 1))
         return 0;
 
-    // retrieve current playing position
-
-    tjs_int buffersamples =
+    const tjs_int buffersamples =
         BufferBytes / (InputFormat.Channels * InputFormat.BytesPerSample);
-    int offset;
-    // DWORD wp, pp;
-    {
-        tTJSCriticalSectionHolder holder(BufferCS);
-        // the critical section protects only here;
-        // the rest is not important code (does anyone care about that
-        // the retrieved visualization becomes wrong a little ?)
-        offset = SoundBuffer->GetCurrentPlaySamples() + aheadsamples;
-        int rblock = offset / AccessUnitSamples;
-        offset %= buffersamples;
-        if(L1BufferSegmentQueues[rblock % L1BufferUnits].GetFilteredLength() ==
-           0)
-            return 0;
-#if 0
-        if(FAILED(SoundBuffer->GetCurrentPosition(&pp, &wp))) return 0;
+    if(buffersamples <= 0 || AccessUnitSamples <= 0 ||
+       SoundBuffer->GetRemainBuffers() == 0)
+        return 0;
+    const tjs_int64 sample =
+        static_cast<tjs_int64>(SoundBuffer->GetCurrentPlaySamples()) + aheadsamples;
+    tjs_int offset = static_cast<tjs_int>(sample % buffersamples);
+    if(offset < 0)
+        offset += buffersamples;
+    const tjs_int rblock = offset / AccessUnitSamples;
+    if(L1BufferSegmentQueues[rblock].GetFilteredLength() == 0)
+        return 0;
 
-        pp += aheadsamples * Format.Format.nBlockAlign;
-        pp = pp % BufferBytes;
-
-        if(L1BufferSegmentQueues[pp/AccessUnitBytes].GetFilteredLength() == 0)
-            return 0;
-#endif
-    }
-#if 0
-    pp /= Format.Format.nBlockAlign;
-
-    tjs_int buffersamples = BufferBytes / Format.Format.nBlockAlign;
-#endif
-    // copy to distination buffer
     tjs_int writtensamples = 0;
     if(numsamples > 0) {
         while(true) {

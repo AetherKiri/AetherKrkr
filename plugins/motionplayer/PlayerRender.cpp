@@ -2774,7 +2774,9 @@ namespace {
 
     template <typename AnimatorState>
     bool stepQueuedAnimatorLike_0x67D01C(AnimatorState &state, double dt,
-                                         double &outValue) {
+                                         double &outValue,
+                                         const motion::detail::ExpressionGraph *graph = nullptr,
+                                         motion::detail::ExpressionGraph::Route *route = nullptr) {
         double remaining = std::max(dt, 0.0);
 
         while(remaining > 0.0) {
@@ -2809,12 +2811,23 @@ namespace {
                 std::pow(std::clamp(static_cast<double>(state.progress), 0.0,
                                     1.0),
                          static_cast<double>(state.weight));
-            state.currentValue = static_cast<float>(
-                state.startValue +
-                (state.targetValue - state.startValue) * ratio);
+            if(graph && route) {
+                // Ease over the full route, skipping gaps between expressions.
+                // Rebuild lazily so an in-flight save resumes at its old phase.
+                if(route->start != state.startValue || route->target != state.targetValue)
+                    *route = graph->route(state.startValue, state.targetValue);
+                state.currentValue = route->sample(ratio);
+            } else {
+                state.currentValue = static_cast<float>(
+                    state.startValue +
+                    (state.targetValue - state.startValue) * ratio);
+            }
             remaining -= consume;
 
-            if(state.progress >= 1.0f) {
+            // Fractional frame ticks (e.g. 60 half-frames at 120 Hz) can
+            // leave a float a few ulps short and delay the script by a tick.
+            if(state.progress >= 1.0f - 8 * std::numeric_limits<float>::epsilon()) {
+                state.progress = 1.0f;
                 state.currentValue = state.targetValue;
                 state.active = false;
             }
@@ -13899,6 +13912,32 @@ namespace motion {
         }
     }
 
+    void Player::advanceTransforms(double frames, bool finish) {
+        if(!finish && !(frames > 0.0)) return;
+        const auto advance = [frames, finish](TransformTrack &track, double &value) {
+            if(!track) return false;
+            if(finish) {
+                value = track->queue.empty() ? track->targetValue : track->queue.back().value;
+            } else if(stepQueuedAnimatorLike_0x67D01C(*track, frames, value)) {
+                return true;
+            }
+            track.reset();
+            return true;
+        };
+        // Apply the sampled pose to the retained root, never to the native
+        // backend again. Its setter already received the timed request.
+        if(advance(_emoteCoordState.xTrack, _emoteCoordState.x))
+            setX(_emoteCoordState.x);
+        if(advance(_emoteCoordState.yTrack, _emoteCoordState.y))
+            setY(_emoteCoordState.y);
+        if(advance(_emoteScaleState.track, _emoteScaleState.value))
+            _layersDirty = true;
+        if(advance(_emoteRotState.track, _emoteRotState.value)) {
+            _rotateAngle = _emoteRotState.value;
+            _layersDirty = true;
+        }
+    }
+
     void Player::frameProgress(double dt) {
         // Aligned to libkrkr2.so Player_progress_inner (0x6C106C):
         // _speed is a bool flag (play/pause). When false, skip progress entirely.
@@ -13924,6 +13963,7 @@ namespace motion {
         }
         const auto *activeClipBeforeProgress = selectActiveClip();
         const double actualDelta = dt;
+        advanceTransforms(actualDelta);
         _frameLastTime = actualDelta;
         _frameLoopTime += actualDelta;
         _loopTime += actualDelta;
@@ -13948,8 +13988,15 @@ namespace motion {
             [this](auto &bucket, double controllerDt) {
                 for(auto &[label, state] : bucket) {
                     double steppedValue = state.currentValue;
+                    const detail::ExpressionGraph *graph = nullptr;
+                    if((state.active || !state.queue.empty()) && _runtime->activeMotion) {
+                        const auto &graphs = _runtime->activeMotion->expressionGraphs;
+                        if(const auto it = graphs.find(label); it != graphs.end())
+                            graph = &it->second;
+                    }
                     const bool stillAnimating = stepQueuedAnimatorLike_0x67D01C(
-                        state, controllerDt, steppedValue);
+                        state, controllerDt, steppedValue, graph,
+                        graph ? &_runtime->expressionRoutes[label] : nullptr);
                     _variableValues[label] = steppedValue;
                     ensureEvalResultSlotLike_0x686944(label) = steppedValue;
                     _evalResultValues[label] = steppedValue;
@@ -14005,6 +14052,19 @@ namespace motion {
             _layersDirty = false;
             _emoteDirty = true;
         } else {
+            auto &speech = _runtime->speechEnvelopes;
+            for(auto it = speech.begin(); it != speech.end();) {
+                const auto value = _evalResultValues.find(it->first);
+                if(value == _evalResultValues.end() || actualDelta <= 0.0) {
+                    it = speech.erase(it);
+                    continue;
+                }
+                value->second = it->second.advance(value->second, actualDelta);
+                if(it->second.elapsed >= detail::SpeechEnvelope::idleFrames)
+                    it = speech.erase(it);
+                else
+                    ++it;
+            }
             stepEmotePhysicsLike_0x678B28(actualDelta);
         }
 

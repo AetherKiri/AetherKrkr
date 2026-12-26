@@ -813,6 +813,8 @@ namespace motion {
             const auto &parent = nodes[parentIdx];
 
             double nodeTime = currentTime;
+            const detail::MotionParameterInfo *parameter = nullptr;
+            double rawValue = 0.0;
             int parameterIndex = node.parameterizeIndex;
             if(parameterIndex < 0 && activeClip) {
                 parameterIndex = activeClip->defaultParameterIndex;
@@ -820,9 +822,8 @@ namespace motion {
             if(parameterIndex >= 0) {
                 if(activeClip && static_cast<size_t>(parameterIndex) <
                                activeClip->parameters.size()) {
-                    const auto &parameter =
-                        activeClip->parameters[
-                            static_cast<size_t>(parameterIndex)];
+                    parameter = &activeClip->parameters[
+                        static_cast<size_t>(parameterIndex)];
                     // Motion nodes form nested Players, while scripts set
                     // variables on the owning root Player. The native binder
                     // resolves an unqualified parameter through that owner
@@ -834,10 +835,10 @@ namespace motion {
                     // well; path-qualified sibling selectors remain isolated
                     // because their leaf parameter name does not match at the
                     // root.
-                    const double rawValue = resolveMotionVariable(
-                        parameter.id, parameter.rangeBegin);
+                    rawValue = resolveMotionVariable(
+                        parameter->id, parameter->rangeBegin);
                     nodeTime = detail::parameterizedClipTime(
-                        *activeClip, parameter, rawValue);
+                        *activeClip, *parameter, rawValue);
                 }
             }
 
@@ -950,6 +951,28 @@ namespace motion {
                         motion::internal::identityMeshControlPoints();
                     node.meshControlPoints.assign(identity.begin(),
                                                   identity.end());
+                }
+                if(parameter && node.nodeType == 0 && (node.meshFlags & 8) &&
+                   _runtime->activeMotion && node.meshCombinators.empty()) {
+                    const auto &ranges = _runtime->activeMotion->blinkRanges;
+                    const auto range = ranges.find(parameter->id);
+                    if(range != ranges.end()) {
+                        // Nested motions inherit the combined value. Only
+                        // the root owns the scripted pose before blinking.
+                        const Player *owner = this;
+                        for(int depth = 0; owner->_motionParentPlayer &&
+                            depth < 32; ++depth)
+                            owner = owner->_motionParentPlayer;
+                        if(owner->_automaticBlinkEnabled) {
+                            const auto &eyes = owner->_type4ControllerAnimators;
+                            const auto base = eyes.find(parameter->id);
+                            const double pose = base == eyes.end()
+                                ? range->second.first : base->second.currentValue;
+                            applySteppedBlink(
+                                node.psbNode, *activeClip, *parameter, range->second,
+                                pose, rawValue, state.src, node.meshControlPoints);
+                        }
+                    }
                 }
             } else {
                 node.meshControlPoints.clear();
@@ -1563,10 +1586,9 @@ namespace motion {
                     const double ch = vn.clipH;
 
                     // Mesh vertex construction (sub_6B98D0, 0x6B9F68..0x6BA760).
-                    // The node's authored patch is always converted to world
-                    // control points so descendants can inherit it.  A render
-                    // grid, however, is allocated only when node+1968 points
-                    // at an inherited mesh chain.
+                    // A textured patch also needs a grid for its own vertices
+                    // when it is the first mesh in a nested motion. Otherwise
+                    // an eyelid stays still while its child stencil deforms.
                     const bool ownMesh =
                         vn.meshType == 1 && vn.meshControlPoints.size() == 32 &&
                         cw > 0.0 && ch > 0.0;
@@ -1595,7 +1617,11 @@ namespace motion {
                         vn.meshWorldControlPoints.clear();
                     }
 
-                    if(vn.meshAncestorIndex >= 0 && cw > 0.0 && ch > 0.0) {
+                    const bool texturedPatch =
+                        ownMesh && vn.nodeType == 0 && vn.meshDivision > 0 &&
+                        vn.interpolatedCache.src.compare(0, 4, "src/") == 0;
+                    if((texturedPatch || vn.meshAncestorIndex >= 0) &&
+                       cw > 0.0 && ch > 0.0) {
                         int divisionSource = ownMesh
                             ? static_cast<int>(vi) : vn.meshAncestorIndex;
                         while(!ownMesh && divisionSource >= 0 &&
@@ -1625,8 +1651,8 @@ namespace motion {
                         const int xSegments = std::clamp(static_cast<int>(
                             static_cast<double>(divTotal) * cw / (cw + ch)),
                             0, divTotal);
-                        vn.meshDivX = xSegments + 1;
-                        vn.meshDivY = divTotal - xSegments + 1;
+                        vn.meshDivX = std::max(2, xSegments + 1);
+                        vn.meshDivY = std::max(2, divTotal - xSegments + 1);
                         const int numPts = vn.meshDivX * vn.meshDivY;
                         vn.meshRenderPoints.resize(numPts * 2);
 
