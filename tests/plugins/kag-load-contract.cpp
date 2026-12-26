@@ -325,3 +325,27 @@ TEST_CASE("root patch configuration does not scan into executable code",
         CHECK(TVPGetStartupPatchPreprocessorPrefix(script).IsEmpty());
     }
 }
+
+TEST_CASE("KAG wait repair respects a transition already in progress",
+          "[kag][transition]") {
+    ScriptEngineOwner engine;
+    engine->ExecScript(TJS_W(
+        "var Scripts = void, signals = 0;"
+        "var kag = %[inTransition:1, conductor:%["
+        "  status:2, mWait:2, waitAll:%[trans:1],"
+        "  pendings:[%[tagname:'envupdate', update:[]]],"
+        "  trigger:function(key) { if(key == 'trans') global.signals++; }"
+        "]];"));
+    engine->ExecScript(TVPGetKagNoTransWaitRepairScript());
+    const auto repair = [&] {
+        return evaluateInteger(engine.operator->(),
+                               TJS_W("AetherKiriRepairNoTransWait()"));
+    };
+    CHECK(repair() == 0);
+    CHECK(evaluateInteger(engine.operator->(), TJS_W("signals")) == 0);
+    engine->ExecScript(TJS_W("kag.inTransition = 0;"));
+    CHECK(repair() == 1);
+    CHECK(evaluateInteger(engine.operator->(), TJS_W("signals")) == 1);
+    engine->ExecScript(TJS_W("kag.conductor.pendings[0].trans = %[time:500];"));
+    CHECK(repair() == 0);
+}

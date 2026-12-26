@@ -123,6 +123,7 @@ using tTVPStorageExistenceProbe = bool (*)(const ttstr &name);
 extern tjs_int TVPRepairShiftedNumberedMovieMappings(
     ttstr &script, tTVPStorageExistenceProbe storageExists);
 
+extern const tjs_char *TVPGetKagNoTransWaitRepairScript();
 extern void TVPArmKagNoTransWaitRepair();
 
 extern void TVPRepairKagNoTransWait();

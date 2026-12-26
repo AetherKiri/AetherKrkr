@@ -4001,15 +4001,17 @@ static bool TVPKagNoTransWaitRepairTraceEnabled() {
     return enabled;
 }
 
-static void TVPInstallKagNoTransWaitRepairHelper() {
-    try {
-        TVPExecuteScript(TJS_W(
+const tjs_char *TVPGetKagNoTransWaitRepairScript() {
+    // The pending envupdate describes the next command. It can have no
+    // transition even while the current one is still awaiting completion.
+    return TJS_W(
             "if(typeof global.AetherKiriRepairNoTransWait == \"undefined\") {\n"
             "  global.AetherKiriLastNoTransWaitRepairInfo = \"\";\n"
             "  global.AetherKiriRepairNoTransWait = function() {\n"
             "    try {\n"
             "      global.AetherKiriLastNoTransWaitRepairInfo = \"\";\n"
             "      if(typeof kag != \"Object\" || !kag || kag.conductor === void) return false;\n"
+            "      if(typeof kag.inTransition != \"undefined\" && kag.inTransition) return false;\n"
             "      var c = kag.conductor;\n"
             "      if(c.status != c.mWait || c.waitAll === void ||\n"
             "         c.waitAll.trans === void || c.pendings === void ||\n"
@@ -4038,7 +4040,12 @@ static void TVPInstallKagNoTransWaitRepairHelper() {
             "      return false;\n"
             "    }\n"
             "  } incontextof global;\n"
-            "}\n"),
+            "}\n");
+}
+
+static void TVPInstallKagNoTransWaitRepairHelper() {
+    try {
+        TVPExecuteScript(TVPGetKagNoTransWaitRepairScript(),
             TJS_W("kag_notrans_wait_repair.tjs"), 0,
             static_cast<tTJSVariant *>(nullptr));
     } catch(const TJS::eTJSScriptError &e) {

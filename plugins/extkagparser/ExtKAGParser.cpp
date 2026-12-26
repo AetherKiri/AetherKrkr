@@ -1261,7 +1261,6 @@ void tTJSNI_ExtKAGParser::ClearBuffer()
     if (DebugLevel > tkdlVerbose)
         TVPAddLog(TJS_W("Invoking: KAGParser::ClearBuffer()"));
     // clear internal buffer
-    ClearTextTagQueue();
     BreakConditionAndMacro();
     // BreakConditionAndMacro() should be before Scenario = NULL,
     // as Scenario is referenced in PopWhileStack();
@@ -1284,6 +1283,9 @@ void tTJSNI_ExtKAGParser::Rewind()
 //---------------------------------------------------------------------------
 void tTJSNI_ExtKAGParser::BreakConditionAndMacro()
 {
+    // A rewind or label jump also invalidates unread character tags and
+    // the boundary tag fetched while translating the previous text run.
+    ClearTextTagQueue();
     if (DebugLevel > tkdlVerbose)
         TVPAddLog(TJS_W("Invoking: BreakConditionAndMacro()"));
 

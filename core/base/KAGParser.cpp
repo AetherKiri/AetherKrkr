@@ -1327,7 +1327,6 @@ void tTJSNI_KAGParser::Clear() {
 //---------------------------------------------------------------------------
 void tTJSNI_KAGParser::ClearBuffer() {
     // clear internal buffer
-    ClearTextTagQueue();
     if(Scenario)
         Scenario->Release(), Scenario = nullptr, Lines = nullptr,
                              CurLineStr = nullptr;
@@ -1348,6 +1347,9 @@ void tTJSNI_KAGParser::Rewind() {
 
 //---------------------------------------------------------------------------
 void tTJSNI_KAGParser::BreakConditionAndMacro() {
+    // A rewind or label jump also invalidates unread character tags and
+    // the boundary tag fetched while translating the previous text run.
+    ClearTextTagQueue();
     // break condition state and macro recording
     RecordingMacro = false;
     ExcludeLevel = -1;
