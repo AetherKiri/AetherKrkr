@@ -38,6 +38,7 @@
 #include "LayerIntf.h"
 #include "MsgIntf.h"
 #include "LayerBitmapIntf.h"
+#include "HostWindow.h"
 #include "LayerTreeOwner.h"
 #include "GraphicsLoaderIntf.h"
 #include "Application.h"
@@ -12361,7 +12362,8 @@ void tTJSNI_BaseLayer::DrawSelf(tTVPDrawable *target, tTVPRect &pr,
         tTVPTempBitmapHolder::FreeTemp();
     } else {
         TVPTraceLayerDrawGpu("drawself-complete", this, pr, cr, target);
-        target->DrawCompleted(pr, MainImage, cr, DisplayType, Opacity);
+        auto *backdrop = TVPHostModalBackdrop(this);
+        target->DrawCompleted(pr, backdrop ? backdrop : MainImage, cr, DisplayType, Opacity);
     }
 }
 
@@ -12377,7 +12379,8 @@ void tTJSNI_BaseLayer::CopySelfForRect(iTVPBaseBitmap *dest, tjs_int destx,
         DoDivisibleTransition(dest, destx, desty, cr);
     } else {
         if(MainImage) {
-            dest->CopyRect(destx, desty, MainImage, cr);
+            auto *backdrop = TVPHostModalBackdrop(this);
+            dest->CopyRect(destx, desty, backdrop ? backdrop : MainImage, cr);
         } else {
             // main image does not exist
             // fill destination with TransparentColor

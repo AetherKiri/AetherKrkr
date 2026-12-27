@@ -40,6 +40,8 @@
 #include "TVPWindow.h"
 #include "Application.h"
 #include "HostWindow.h"
+#include "LayerIntf.h"
+#include "LayerBitmapIntf.h"
 #include "HostScriptLoop.h"
 #include "EngineLoop.h"
 #include "Exception.h"
@@ -82,6 +84,8 @@ bool g_host_prefer_gpu_frame = true;
 std::atomic_bool g_host_publish_raw_source_frame{false};
 std::vector<tTJSNI_Window *> g_host_window_owners;
 
+bool g_layered_windows = false;
+
 // The scope lives on the suspended script stack. A script may invalidate
 // its window from an input callback, so detach it before deleting the form.
 struct HostModal {
@@ -90,6 +94,65 @@ struct HostModal {
     std::unique_ptr<GodotTexture2D> background;
     std::unique_ptr<GodotTexture2D> frame;
     tTVPRect bounds{0, 0, 0, 0};
+
+    std::unique_ptr<tTVPBaseTexture> backdrop;
+    const tTJSNI_BaseLayer *primary = nullptr;
+
+    // Portable scripts can bypass the native bitmap submission and leave
+    // the layered window's content as a full-size child of a solid client
+    // area. Only replace that backing, never a drawn primary or a button.
+    void prepareBackdrop() {
+        if(!g_layered_windows || !background || !window->GetDrawDevice()) return;
+        auto *root = window->GetDrawDevice()->GetPrimaryLayer();
+        if(!root || root->GetType() != ltOpaque || !root->GetMainImage()) return;
+        const int w = root->GetWidth(), h = root->GetHeight();
+        if(w <= 0 || h <= 0 || w > background->GetWidth() ||
+           h > background->GetHeight() || root->GetImageWidth() != w ||
+           root->GetImageHeight() != h) return;
+        tTJSNI_BaseLayer *surface = nullptr;
+        for(tjs_uint i = 0; i < root->GetCount(); ++i) {
+            auto *child = root->GetChildren(i);
+            if(!child || !child->IsSeen()) continue;
+            surface = child;
+            break;
+        }
+        if(!surface || surface->GetType() != ltAlpha ||
+           surface->GetLeft() || surface->GetTop() ||
+           surface->GetWidth() != w || surface->GetHeight() != h ||
+           !surface->GetMainImage() || surface->GetImageWidth() != w ||
+           surface->GetImageHeight() != h) return;
+        if(surface->GetMaskPixel(0, 0) && surface->GetMaskPixel(w - 1, 0) &&
+           surface->GetMaskPixel(0, h - 1) && surface->GetMaskPixel(w - 1, h - 1))
+            return;
+        auto *image = root->GetMainImage();
+        if(!image->Is32BPP()) return;
+        // An opaque client's alpha channel is unused and may vary after
+        // resizing its bitmap. Only the RGB plane describes the fill.
+        const auto fill = image->GetPoint(0, 0) & 0xffffffu;
+        for(int y = 0; y < h; ++y) {
+            auto *row = static_cast<const uint32_t *>(image->GetScanLine(y));
+            if(!row || !std::all_of(row, row + w, [fill](uint32_t c) {
+                return (c & 0xffffffu) == fill;
+            }))
+                return;
+        }
+        const int x = (background->GetWidth() - w) / 2;
+        const int y = (background->GetHeight() - h) / 2;
+        auto tile = std::make_unique<tTVPBaseTexture>(w, h);
+        auto *dst = tile->GetTexture();
+        const tTVPRect rect(0, 0, w, h);
+        auto *gpu = dynamic_cast<GodotTexture2D *>(dst);
+        if(!gpu || !g_host_prefer_gpu_frame || !gpu->EnsureGpuHandle() ||
+           !background->EnsureGpuHandle() || !background->UploadCpuToGpu(false) ||
+           !gpu->CopyGpuFrom(background.get(), rect, tTVPRect(x, y, x + w, y + h))) {
+            auto *row = static_cast<const uint32_t *>(background->GetScanLineForRead(y));
+            if(!row) return;
+            dst->Update(row + x, TVPTextureFormat::RGBA, background->GetPitch(), rect);
+        }
+        primary = root;
+        backdrop = std::move(tile);
+        root->Update();
+    }
 
     static bool copy(GodotTexture2D &dst, iTVPTexture2D *src, const tTVPRect &rect) {
         if(src->GetFormat() != TVPTextureFormat::RGBA) return false;
@@ -740,6 +803,14 @@ void ApplyDrawDeviceSurfaceRect(iTVPDrawDevice *dd, const tTVPRect &rect,
 
 }
 
+void TVPHostEnableLayeredWindows(bool enabled) {
+    g_layered_windows = enabled;
+}
+
+tTVPBaseTexture *TVPHostModalBackdrop(const tTJSNI_BaseLayer *layer) {
+    return g_modal && g_modal->primary == layer ? g_modal->backdrop.get() : nullptr;
+}
+
 tTJSNI_Window *TVPGetHostWindow() {
     if(g_modal) return g_modal->window;
     for(auto it = g_host_window_owners.rbegin();
@@ -890,6 +961,7 @@ extern "C" void TVPHostResetForGameSession() {
         g_host_video_overlay_right = 0;
         g_host_video_overlay_bottom = 0;
     }
+    g_layered_windows = false;
     g_host_window_owners.clear();
     g_postDrawHook = nullptr;
     spdlog::info("Host render state reset for next game session");
@@ -1131,6 +1203,7 @@ public:
         try {
             if(auto *loop = EngineLoop::GetInstance()) loop->ResetPointerState();
             modal.window->SetVisible(true);
+            modal.prepareBackdrop();
             modal.window->UpdateContent();
             while(modal.window && modal.window->GetVisible() && !TVPTerminated) {
                 if(!TVPYieldHostModal())

@@ -1,4 +1,5 @@
 #include "DebugIntf.h"
+#include "HostWindow.h"
 #include "MsgIntf.h"
 #include "StorageIntf.h"
 #include "ncbind.hpp"
@@ -626,6 +627,7 @@ tjs_error TJS_INTF_METHOD layeredWindowCompatCb(
 }
 
 void registerLayeredWindowCompat() {
+    TVPHostEnableLayeredWindows(true);
     iTJSDispatch2 *global = TVPGetScriptDispatch();
     if(!global)
         return;
@@ -644,6 +646,7 @@ void registerLayeredWindowCompat() {
 }
 
 void unregisterLayeredWindowCompat() {
+    TVPHostEnableLayeredWindows(false);
     iTJSDispatch2 *global = TVPGetScriptDispatch();
     if(!global)
         return;

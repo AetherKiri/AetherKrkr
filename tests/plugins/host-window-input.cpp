@@ -19,6 +19,8 @@
 #include "tvpgl.h"
 
 extern tTJS *TVPScriptEngine;
+extern "C" bool TVPHostCopyLatestFrameRGBA(void *, size_t, uint32_t *, uint32_t *,
+                                            uint32_t *, uint64_t *);
 extern "C" void TVPHostSetSurfaceSize(uint32_t width, uint32_t height);
 extern "C" void TVPHostSetPreferGpuFrame(bool enabled);
 
@@ -61,6 +63,7 @@ public:
 
     ~WindowRuntime() {
         TVPStopHostScriptLoop();
+        TVPHostEnableLayeredWindows(false);
         run(TJS_W("invalidate setup; invalidate main;"));
         loop_->ResetPointerState();
         TVPScriptEngine->Release();
@@ -361,4 +364,44 @@ TEST_CASE("modal layers use parent coordinates on a letterboxed host",
     runtime.run(TJS_W("setup.visible = false;"));
     TVPRunHostScriptStep(step);
     runtime.run(TJS_W("invalidate prompt; invalidate scene;"));
+}
+
+TEST_CASE("layered modal corners expose the scene without changing script pixels",
+          "[render][window][modal]") {
+    WindowRuntime runtime;
+    auto *global = TVPScriptEngine->GetGlobalNoAddRef();
+    auto *klass = TVPCreateNativeClass_Layer();
+    tTJSVariant value(klass);
+    global->PropSet(TJS_MEMBERENSURE, TJS_W("Layer"), nullptr, &value, global);
+    klass->Release();
+    TVPHostSetPreferGpuFrame(false);
+    TVPHostEnableLayeredWindows(true);
+    runtime.run(TJS_W(
+        "setup.visible = false; main.visible = true;"
+        "function panel(win, parent, w, h, color) {"
+        "  var l = new Layer(win, parent);"
+        "  l.setSize(w,h); l.setImageSize(w,h);"
+        "  if(parent !== null) l.type = 2;"
+        "  l.fillRect(0,0,w,h,color); l.visible = true; return l;"
+        "}"
+        "var scene = panel(main,null,128,96,0xff002244);"
+        "var client = panel(setup,null,64,48,0xffeeeeee);"
+        "client.setMaskPixel(0,0,0);"
+        "var content = panel(setup,client,64,48,0);"
+        "content.fillRect(4,4,56,40,0xff995533);"));
+    auto step = [] { TVPScriptEngine->ExecScript(TJS_W("setup.showModal();")); };
+    TVPRunHostScriptStep(step);
+    std::vector<uint32_t> pixels(128*96);
+    uint32_t width = 0, height = 0;
+    REQUIRE(TVPHostCopyLatestFrameRGBA(pixels.data(), pixels.size()*4, &width,
+                                       &height, nullptr, nullptr));
+    REQUIRE(width == 128);
+    REQUIRE(height == 96);
+    CHECK(pixels[24*128+32] == pixels[0]);
+    CHECK(pixels[71*128+95] == pixels[0]);
+    CHECK(pixels[48*128+64] != pixels[0]);
+    CHECK(runtime.value(TJS_W("client.getMainPixel(0,0)")) == 0xeeeeee);
+    runtime.run(TJS_W("setup.visible = false;"));
+    TVPRunHostScriptStep(step);
+    runtime.run(TJS_W("invalidate content; invalidate client; invalidate scene;"));
 }
