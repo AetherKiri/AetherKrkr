@@ -40,6 +40,10 @@
 #include "TVPWindow.h"
 #include "Application.h"
 #include "HostWindow.h"
+#include "HostScriptLoop.h"
+#include "EngineLoop.h"
+#include "Exception.h"
+#include <memory>
 #include "HostViewport.h"
 #include "RenderManager.h"
 #include "GodotRenderManager.h"
@@ -77,6 +81,67 @@ uint32_t g_host_surface_height = 1080;
 bool g_host_prefer_gpu_frame = true;
 std::atomic_bool g_host_publish_raw_source_frame{false};
 std::vector<tTJSNI_Window *> g_host_window_owners;
+
+// The scope lives on the suspended script stack. A script may invalidate
+// its window from an input callback, so detach it before deleting the form.
+struct HostModal {
+    tTJSNI_Window *window;
+    HostModal *previous;
+    std::unique_ptr<GodotTexture2D> background;
+    std::unique_ptr<GodotTexture2D> frame;
+    tTVPRect bounds{0, 0, 0, 0};
+
+    static bool copy(GodotTexture2D &dst, iTVPTexture2D *src, const tTVPRect &rect) {
+        if(src->GetFormat() != TVPTextureFormat::RGBA) return false;
+        if(auto *gpu = dynamic_cast<GodotTexture2D *>(src);
+           gpu && g_host_prefer_gpu_frame && gpu->EnsureGpuHandle() &&
+           gpu->UploadCpuToGpu(false) && dst.EnsureGpuHandle() &&
+           dst.CopyGpuFrom(gpu, rect, tTVPRect(0, 0, src->GetWidth(), src->GetHeight())))
+            return true;
+        auto *pixels = src->GetPixelData();
+        if(!pixels) return false;
+        dst.Update(pixels, TVPTextureFormat::RGBA, src->GetPitch(), rect);
+        return true;
+    }
+
+    void capture(iTVPTexture2D *src) {
+        const int w = src->GetWidth(), h = src->GetHeight();
+        background = std::make_unique<GodotTexture2D>(
+            nullptr, 0, w, h, TVPTextureFormat::RGBA);
+        if(!copy(*background, src, tTVPRect(0, 0, w, h)))
+            background.reset();
+    }
+
+    iTVPTexture2D *compose(iTVPTexture2D *dialog) {
+        bounds = tTVPRect(0, 0, 0, 0);
+        if(!background) return dialog;
+        const int w = background->GetWidth(), h = background->GetHeight();
+        const int dw = dialog->GetWidth(), dh = dialog->GetHeight();
+        if(dw > w || dh > h || (dw == w && dh == h)) return dialog;
+        const int x = (w - dw) / 2, y = (h - dh) / 2;
+        const tTVPRect target(x, y, x + dw, y + dh);
+        if(!frame)
+            frame = std::make_unique<GodotTexture2D>(
+                nullptr, 0, w, h, TVPTextureFormat::RGBA);
+        if(!copy(*frame, background.get(), tTVPRect(0, 0, w, h)) ||
+           !copy(*frame, dialog, target))
+            return dialog;
+        bounds = target;
+        return frame.get();
+    }
+
+    tTVPRect viewport(const tTVPRect &surface) const {
+        if(bounds.is_empty()) return surface;
+        const auto x = [&](int v) {
+            return surface.left + int(int64_t(v) * surface.get_width() / frame->GetWidth());
+        };
+        const auto y = [&](int v) {
+            return surface.top + int(int64_t(v) * surface.get_height() / frame->GetHeight());
+        };
+        return tTVPRect(x(bounds.left), y(bounds.top), x(bounds.right), y(bounds.bottom));
+    }
+};
+HostModal *g_modal = nullptr;
 
 struct HostTextInputState {
     tTJSNI_Window *owner = nullptr;
@@ -289,6 +354,8 @@ void RegisterHostWindow(tTJSNI_Window *owner) {
 }
 
 void UnregisterHostWindow(tTJSNI_Window *owner) {
+    for(auto *modal = g_modal; modal; modal = modal->previous)
+        if(modal->window == owner) modal->window = nullptr;
     if(owner == nullptr)
         return;
     g_host_window_owners.erase(
@@ -674,6 +741,7 @@ void ApplyDrawDeviceSurfaceRect(iTVPDrawDevice *dd, const tTVPRect &rect,
 }
 
 tTJSNI_Window *TVPGetHostWindow() {
+    if(g_modal) return g_modal->window;
     for(auto it = g_host_window_owners.rbegin();
         it != g_host_window_owners.rend(); ++it) {
         if((*it)->CanDeliverEvents())
@@ -1029,25 +1097,52 @@ public:
     }
 
     void ShowWindowAsModal() override {
-        // The engine runs on the host UI thread, so returning immediately
-        // would make Window.showModal() read its default result and destroy
-        // the dialog. Use the platform's nested modal loop instead. This is
-        // also usable on mobile, where the platform implementation keeps its
-        // native run loop alive while waiting for the selected button.
-        const ttstr prompt = TJS_W("Continue with this operation?");
-        const ttstr caption = caption_.empty()
-                                  ? ttstr(TJS_W("Confirmation"))
-                                  : ttstr(caption_.c_str());
-        const bool accepted =
-            TVPShowSimpleMessageBoxYesNo(prompt, caption) == 0;
+        if(!owner_ || closing_) return;
+        for(auto *m = g_modal; m; m = m->previous)
+            if(m->window == owner_)
+                throw Exception(TJS_W("Window is already modal"));
 
-        if(owner_ != nullptr) {
-            if(iTJSDispatch2 *script_owner = owner_->GetOwnerNoAddRef()) {
-                tTJSVariant value(accepted ? 1 : 0);
-                script_owner->PropSet(TJS_MEMBERENSURE, TJS_W("result"),
-                                      nullptr, &value, script_owner);
+        // The caller may immediately inspect the dialog's fields and
+        // invalidate it when showModal returns. Keep the real TJS invocation
+        // suspended while the host continues to draw and route input.
+        HostModal modal{owner_, g_modal};
+        visible_ = false;
+        if(auto *parent = TVPGetHostWindow()) {
+            // Flush pending layer changes (including any dimming layer).
+            // Capture the parent's composed frame, also for nested dialogs.
+            parent->UpdateContent();
+            if(auto *form = dynamic_cast<HostWindowLayer *>(parent->GetForm())) {
+                struct CaptureScope {
+                    HostWindowLayer *form;
+                    ~CaptureScope() { form->capture_ = nullptr; }
+                } scope{form};
+                form->capture_ = &modal;
+                parent->DeliverDrawDeviceShow();
             }
         }
+        g_modal = &modal;
+        auto finish = [&] {
+            g_modal = modal.previous;
+            if(modal.window) modal.window->SetVisible(false);
+            TVPClearAllWindowInputEvents();
+            if(auto *loop = EngineLoop::GetInstance()) loop->ResetPointerState();
+            if(auto *window = TVPGetHostWindow()) window->RequestUpdate();
+        };
+        try {
+            if(auto *loop = EngineLoop::GetInstance()) loop->ResetPointerState();
+            modal.window->SetVisible(true);
+            modal.window->UpdateContent();
+            while(modal.window && modal.window->GetVisible() && !TVPTerminated) {
+                if(!TVPYieldHostModal())
+                    throw EAbort(TJS_W("Session closed"));
+                if(modal.window && modal.window->GetVisible())
+                    Application->Run();
+            }
+        } catch(...) {
+            finish();
+            throw;
+        }
+        finish();
     }
 
     bool GetVisible() override { return visible_; }
@@ -1102,7 +1197,12 @@ public:
     void UpdateDrawBuffer(iTVPTexture2D *tex) override {
         // Background windows can still redraw while a setup window is open.
         // Only publish the window that receives the host's input.
-        if(!owner_ || owner_ != TVPGetHostWindow()) return;
+        if(!tex || !owner_ || owner_ != TVPGetHostWindow()) return;
+        if(g_modal) tex = g_modal->compose(tex);
+        if(capture_) {
+            capture_->capture(tex);
+            return;
+        }
 #if !defined(KRKR_ENABLE_GPU_BRIDGE)
         if (!tex || !owner_) return;
         const tjs_uint tw = tex->GetWidth();
@@ -1113,7 +1213,8 @@ public:
         tjs_int surface_h = 0;
         GetHostSurfaceSize(static_cast<tjs_int>(tw), static_cast<tjs_int>(th),
                            surface_w, surface_h);
-        const tTVPRect surface_rect = TVPGetHostViewport(tw, th, surface_w, surface_h);
+        const auto surface_fit = TVPGetHostViewport(tw, th, surface_w, surface_h);
+        const auto surface_rect = g_modal ? g_modal->viewport(surface_fit) : surface_fit;
 
         if(g_host_prefer_gpu_frame && !HasHostVideoOverlayFrame()) {
         if(auto *godot_tex = dynamic_cast<GodotTexture2D *>(tex);
@@ -1169,7 +1270,8 @@ public:
         tjs_int surface_h = 0;
         GetHostSurfaceSize(static_cast<tjs_int>(tw), static_cast<tjs_int>(th),
                            surface_w, surface_h);
-        const tTVPRect surface_rect = TVPGetHostViewport(tw, th, surface_w, surface_h);
+        const auto surface_fit = TVPGetHostViewport(tw, th, surface_w, surface_h);
+        const auto surface_rect = g_modal ? g_modal->viewport(surface_fit) : surface_fit;
 
         if(HasHostVideoOverlayFrame()) {
             StoreLatestCpuFrameFromTexture(tex);
@@ -1545,6 +1647,10 @@ public:
 
 private:
     void PerformActualClose() {
+        if(g_modal && g_modal->window == owner_) {
+            SetVisible(false);
+            return;
+        }
         closing_ = true;
         spdlog::debug("HostWindowLayer::Close performing close");
         if(owner_ == TVPMainWindow) {
@@ -1736,6 +1842,7 @@ private:
 #endif
     }
 
+    HostModal *capture_ = nullptr;
     tTJSNI_Window *owner_;
     bool visible_;
     std::string caption_;

@@ -13,6 +13,7 @@
 #include "tjsDebug.h"
 
 #include "Application.h"
+#include "HostScriptLoop.h"
 #include "SysInitIntf.h"
 #include "SysInitImpl.h"
 #include "DebugIntf.h"
@@ -528,7 +529,7 @@ bool tTVPApplication::StartApplication(ttstr path) {
 
         spdlog::debug("StartApplication: TVPInitializeStartupScript...");
         spdlog::default_logger()->flush();
-        TVPInitializeStartupScript();
+        TVPRunHostScriptStep(TVPInitializeStartupScript);
 
         TVPBoostAutoMountPaths();
         _project_startup = true;
@@ -748,26 +749,24 @@ void tTVPApplication::Run() {
             TVPSystemUninit();
             TVPExitApplication(TVPTerminateCode);
         }
-        //	TVPBreathe();
+        TVPRunHostScriptStep([] {
 #if defined(__ANDROID__)
-        TVPAndroidAppLog("Application::Run before ProcessMessages");
+            TVPAndroidAppLog("Application::Run before ProcessMessages");
 #endif
-        ProcessMessages();
+            Application->ProcessMessages();
 #if defined(__ANDROID__)
-        TVPAndroidAppLog("Application::Run after ProcessMessages");
+            TVPAndroidAppLog("Application::Run after ProcessMessages");
 #endif
-        if(TVPSystemControl)
+            if(TVPSystemControl) {
 #if defined(__ANDROID__)
-        {
-            TVPAndroidAppLog("Application::Run before SystemWatchTimerTimer");
+                TVPAndroidAppLog("Application::Run before SystemWatchTimerTimer");
 #endif
-            TVPSystemControl->SystemWatchTimerTimer();
+                TVPSystemControl->SystemWatchTimerTimer();
 #if defined(__ANDROID__)
-            TVPAndroidAppLog("Application::Run after SystemWatchTimerTimer");
-        }
+                TVPAndroidAppLog("Application::Run after SystemWatchTimerTimer");
 #endif
-        //		TVPDeliverWindowUpdateEvents(); // from
-        // SystemWatchTimerTimer
+            }
+        });
     } catch(const EAbort &) {
         // nothing to do
 #if !(defined(_MSC_VER) && defined(_DEBUG))
@@ -1122,6 +1121,7 @@ bool tTVPApplication::RetryAudioRendererForHost() {
 }
 
 void tTVPApplication::OnDeactivate() {
+    if(TVPHostSessionTeardown) TVPStopHostScriptLoop();
     application_activating_ = false;
     if(!_project_startup)
         return;
@@ -1153,6 +1153,7 @@ void tTVPApplication::OnDeactivate() {
 }
 
 void tTVPApplication::OnExit() {
+    TVPStopHostScriptLoop();
     TVPUninitScriptEngine();
 
     delete TVPSystemControl;
