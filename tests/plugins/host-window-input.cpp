@@ -400,6 +400,15 @@ TEST_CASE("layered modal corners expose the scene without changing script pixels
     CHECK(pixels[24*128+32] == pixels[0]);
     CHECK(pixels[71*128+95] == pixels[0]);
     CHECK(pixels[48*128+64] != pixels[0]);
+    const auto oldBackground = pixels[0];
+    const auto oldContent = pixels[48*128+64];
+    runtime.run(TJS_W("scene.fillRect(0,0,128,96,0xff885500);"));
+    TVPRunHostScriptStep(step);
+    REQUIRE(TVPHostCopyLatestFrameRGBA(pixels.data(), pixels.size()*4, &width,
+                                       &height, nullptr, nullptr));
+    CHECK(pixels[0] != oldBackground);
+    CHECK(pixels[24*128+32] == pixels[0]);
+    CHECK(pixels[48*128+64] == oldContent);
     CHECK(runtime.value(TJS_W("client.getMainPixel(0,0)")) == 0xeeeeee);
     runtime.run(TJS_W("setup.visible = false;"));
     TVPRunHostScriptStep(step);
