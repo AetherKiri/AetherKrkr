@@ -6,10 +6,12 @@
 #include "GodotRenderManager.h"
 #include "HostViewport.h"
 #include "HostWindow.h"
+#include "HostScriptLoop.h"
 #include "LayerImpl.h"
 #include "ScriptMgnIntf.h"
 #include "StorageIntf.h"
 #include "SysInitIntf.h"
+#include "SysInitImpl.h"
 #include "SystemControl.h"
 #include "SystemIntf.h"
 #include "WindowIntf.h"
@@ -17,6 +19,8 @@
 #include "tvpgl.h"
 
 extern tTJS *TVPScriptEngine;
+extern "C" bool TVPHostCopyLatestFrameRGBA(void *, size_t, uint32_t *, uint32_t *,
+                                            uint32_t *, uint64_t *);
 extern "C" void TVPHostSetSurfaceSize(uint32_t width, uint32_t height);
 extern "C" void TVPHostSetPreferGpuFrame(bool enabled);
 
@@ -24,6 +28,7 @@ namespace {
 class WindowRuntime {
 public:
     WindowRuntime() {
+        TVPTerminated = false;
         TVPInitTVPGL();
         TVPSetCurrentDirectory(TJS_W("file://./"));
         TVPSetCommandLine(TJS_W("renderer"), TJS_W("software"));
@@ -57,6 +62,8 @@ public:
     }
 
     ~WindowRuntime() {
+        TVPStopHostScriptLoop();
+        TVPHostEnableLayeredWindows(false);
         run(TJS_W("invalidate setup; invalidate main;"));
         loop_->ResetPointerState();
         TVPScriptEngine->Release();
@@ -239,4 +246,171 @@ TEST_CASE("host raw frames map pointer input through the fitted viewport",
     CHECK(runtime.value(TJS_W("mouseY")) == 192);
     runtime.run(TJS_W("invalidate primary;"));
     TVPHostSetSurfaceSize(1920, 1080);
+}
+
+TEST_CASE("modal windows wait for script input and preserve arbitrary results",
+          "[input][window][modal]") {
+    WindowRuntime runtime;
+    runtime.run(TJS_W(
+        "invalidate setup; main.visible = true;"
+        "class Prompt extends Window {"
+        "  var result = -1, allow = false;"
+        "  function Prompt() { super.Window(); visible = false; }"
+        "  function onCloseQuery() { super.onCloseQuery(allow); }"
+        "  function onKeyDown(key, shift) { result = key; close(); }"
+        "}"
+        "setup = new Prompt(); var answer = -2;"));
+    auto *parent = TVPGetHostWindow();
+    auto step = [] {
+        TVPScriptEngine->ExecScript(TJS_W(
+            "setup.showModal(); answer = setup.result;"));
+    };
+    TVPRunHostScriptStep(step);
+    REQUIRE(TVPGetHostWindow() != parent);
+    CHECK(runtime.value(TJS_W("answer")) == -2);
+    runtime.run(TJS_W("main.bringToFront();"));
+    REQUIRE(runtime.queue(kEngineInputKeyDown));
+    TVPRunHostScriptStep(step);
+    CHECK(runtime.value(TJS_W("answer")) == -2);
+    CHECK(runtime.value(TJS_W("setup.result")) == 65);
+    CHECK(runtime.value(TJS_W("main.keys")) == 0);
+    runtime.run(TJS_W("setup.allow = true;"));
+    REQUIRE(runtime.queue(kEngineInputKeyDown));
+    TVPRunHostScriptStep(step);
+    CHECK(runtime.value(TJS_W("answer")) == 65);
+    CHECK(TVPGetHostWindow() == parent);
+    CHECK(runtime.value(TJS_W("setup.visible")) == 0);
+
+    runtime.run(TJS_W("answer = -3; setup.result = 42;"));
+    TVPRunHostScriptStep(step);
+    CHECK(runtime.value(TJS_W("answer")) == -3);
+    runtime.run(TJS_W("setup.visible = false;"));
+    TVPRunHostScriptStep(step);
+    CHECK(runtime.value(TJS_W("answer")) == 42);
+    CHECK(TVPGetHostWindow() == parent);
+}
+
+TEST_CASE("nested modals restore their caller and unwind on teardown",
+          "[input][window][modal]") {
+    WindowRuntime runtime;
+    runtime.run(TJS_W(
+        "invalidate setup; main.visible = true; var depth = 0;"
+        "class Outer extends Window {"
+        "  function Outer() { super.Window(); visible = false; }"
+        "  function onKeyDown(key, shift) {"
+        "    depth = 2; child.showModal(); depth = 1;"
+        "  }"
+        "}"
+        "setup = new Outer(); var child = new InputWindow();"
+        "child.visible = false;"));
+    auto *parent = TVPGetHostWindow();
+    auto step = [] {
+        TVPScriptEngine->ExecScript(TJS_W(
+            "depth = 1; setup.showModal(); depth = 0;"));
+    };
+    TVPRunHostScriptStep(step);
+    auto *outer = TVPGetHostWindow();
+    REQUIRE(outer != parent);
+    REQUIRE(runtime.queue(kEngineInputKeyDown));
+    TVPRunHostScriptStep(step);
+    REQUIRE(TVPGetHostWindow() != outer);
+    REQUIRE(runtime.value(TJS_W("depth")) == 2);
+    SECTION("invalidating the top window resumes only its caller") {
+        runtime.run(TJS_W("invalidate child;"));
+        TVPRunHostScriptStep(step);
+        CHECK(TVPGetHostWindow() == outer);
+        CHECK(runtime.value(TJS_W("depth")) == 1);
+        runtime.run(TJS_W("setup.visible = false;"));
+        TVPRunHostScriptStep(step);
+        CHECK(runtime.value(TJS_W("depth")) == 0);
+    }
+    SECTION("teardown does not accept the pending dialog") {
+        TVPStopHostScriptLoop();
+        CHECK(runtime.value(TJS_W("depth")) != 0);
+        runtime.run(TJS_W("invalidate child;"));
+    }
+    CHECK(TVPGetHostWindow() == parent);
+}
+
+TEST_CASE("modal layers use parent coordinates on a letterboxed host",
+          "[input][render][window][modal]") {
+    WindowRuntime runtime;
+    auto *global = TVPScriptEngine->GetGlobalNoAddRef();
+    auto *klass = TVPCreateNativeClass_Layer();
+    tTJSVariant value(klass);
+    global->PropSet(TJS_MEMBERENSURE, TJS_W("Layer"), nullptr, &value, global);
+    klass->Release();
+    TVPHostSetPreferGpuFrame(false);
+    TVPHostSetSurfaceSize(1920, 1080);
+    runtime.run(TJS_W(
+        "setup.visible = false; main.visible = true;"
+        "var clickedX = -1, clickedY = -1;"
+        "class Surface extends Layer {"
+        "  function Surface(w, x, y) {"
+        "    super.Layer(w,null); setSize(x,y); setImageSize(x,y);"
+        "    hitThreshold = 0; visible = true;"
+        "  }"
+        "  function onMouseDown(x,y,b,s) { clickedX = x; clickedY = y; }"
+        "}"
+        "var scene = new Surface(main, 800, 600);"
+        "var prompt = new Surface(setup, 400, 200);"));
+    auto step = [] { TVPScriptEngine->ExecScript(TJS_W("setup.showModal();")); };
+    TVPRunHostScriptStep(step);
+    REQUIRE(runtime.queue(kEngineInputPointerDown, 780, 450));
+    TVPRunHostScriptStep(step);
+    CHECK(runtime.value(TJS_W("clickedX")) == 100);
+    CHECK(runtime.value(TJS_W("clickedY")) == 50);
+    CHECK(runtime.value(TJS_W("main.downs")) == 0);
+    runtime.run(TJS_W("setup.visible = false;"));
+    TVPRunHostScriptStep(step);
+    runtime.run(TJS_W("invalidate prompt; invalidate scene;"));
+}
+
+TEST_CASE("layered modal corners expose the scene without changing script pixels",
+          "[render][window][modal]") {
+    WindowRuntime runtime;
+    auto *global = TVPScriptEngine->GetGlobalNoAddRef();
+    auto *klass = TVPCreateNativeClass_Layer();
+    tTJSVariant value(klass);
+    global->PropSet(TJS_MEMBERENSURE, TJS_W("Layer"), nullptr, &value, global);
+    klass->Release();
+    TVPHostSetPreferGpuFrame(false);
+    TVPHostEnableLayeredWindows(true);
+    runtime.run(TJS_W(
+        "setup.visible = false; main.visible = true;"
+        "function panel(win, parent, w, h, color) {"
+        "  var l = new Layer(win, parent);"
+        "  l.setSize(w,h); l.setImageSize(w,h);"
+        "  if(parent !== null) l.type = 2;"
+        "  l.fillRect(0,0,w,h,color); l.visible = true; return l;"
+        "}"
+        "var scene = panel(main,null,128,96,0xff002244);"
+        "var client = panel(setup,null,64,48,0xffeeeeee);"
+        "client.setMaskPixel(0,0,0);"
+        "var content = panel(setup,client,64,48,0);"
+        "content.fillRect(4,4,56,40,0xff995533);"));
+    auto step = [] { TVPScriptEngine->ExecScript(TJS_W("setup.showModal();")); };
+    TVPRunHostScriptStep(step);
+    std::vector<uint32_t> pixels(128*96);
+    uint32_t width = 0, height = 0;
+    REQUIRE(TVPHostCopyLatestFrameRGBA(pixels.data(), pixels.size()*4, &width,
+                                       &height, nullptr, nullptr));
+    REQUIRE(width == 128);
+    REQUIRE(height == 96);
+    CHECK(pixels[24*128+32] == pixels[0]);
+    CHECK(pixels[71*128+95] == pixels[0]);
+    CHECK(pixels[48*128+64] != pixels[0]);
+    const auto oldBackground = pixels[0];
+    const auto oldContent = pixels[48*128+64];
+    runtime.run(TJS_W("scene.fillRect(0,0,128,96,0xff885500);"));
+    TVPRunHostScriptStep(step);
+    REQUIRE(TVPHostCopyLatestFrameRGBA(pixels.data(), pixels.size()*4, &width,
+                                       &height, nullptr, nullptr));
+    CHECK(pixels[0] != oldBackground);
+    CHECK(pixels[24*128+32] == pixels[0]);
+    CHECK(pixels[48*128+64] == oldContent);
+    CHECK(runtime.value(TJS_W("client.getMainPixel(0,0)")) == 0xeeeeee);
+    runtime.run(TJS_W("setup.visible = false;"));
+    TVPRunHostScriptStep(step);
+    runtime.run(TJS_W("invalidate content; invalidate client; invalidate scene;"));
 }

@@ -40,6 +40,12 @@
 #include "TVPWindow.h"
 #include "Application.h"
 #include "HostWindow.h"
+#include "LayerIntf.h"
+#include "LayerBitmapIntf.h"
+#include "HostScriptLoop.h"
+#include "EngineLoop.h"
+#include "Exception.h"
+#include <memory>
 #include "HostViewport.h"
 #include "RenderManager.h"
 #include "GodotRenderManager.h"
@@ -77,6 +83,156 @@ uint32_t g_host_surface_height = 1080;
 bool g_host_prefer_gpu_frame = true;
 std::atomic_bool g_host_publish_raw_source_frame{false};
 std::vector<tTJSNI_Window *> g_host_window_owners;
+
+bool g_layered_windows = false;
+
+// The scope lives on the suspended script stack. A script may invalidate
+// its window from an input callback, so detach it before deleting the form.
+struct HostModal {
+    tTJSNI_Window *window;
+    HostModal *previous;
+    tTJSNI_Window *parent;
+    std::unique_ptr<GodotTexture2D> background;
+    std::unique_ptr<GodotTexture2D> frame;
+    tTVPRect bounds{0, 0, 0, 0};
+
+    std::unique_ptr<tTVPBaseTexture> backdrop;
+    const tTJSNI_BaseLayer *primary = nullptr;
+    tjs_uint primaryWidth = 0, primaryHeight = 0;
+
+    // Portable scripts can bypass the native bitmap submission and leave
+    // the layered window's content as a full-size child of a solid client
+    // area. Only replace that backing, never a drawn primary or a button.
+    void prepareBackdrop(tTJSNI_BaseLayer *root) {
+        if(root->GetType() != ltOpaque || !root->GetMainImage()) return;
+        const int w = root->GetWidth(), h = root->GetHeight();
+        if(w <= 0 || h <= 0 || w > background->GetWidth() ||
+           h > background->GetHeight() || root->GetImageWidth() != w ||
+           root->GetImageHeight() != h) return;
+        tTJSNI_BaseLayer *surface = nullptr;
+        for(tjs_uint i = 0; i < root->GetCount(); ++i) {
+            auto *child = root->GetChildren(i);
+            if(!child || !child->IsSeen()) continue;
+            surface = child;
+            break;
+        }
+        if(!surface || surface->GetType() != ltAlpha ||
+           surface->GetLeft() || surface->GetTop() ||
+           surface->GetWidth() != w || surface->GetHeight() != h ||
+           !surface->GetMainImage() || surface->GetImageWidth() != w ||
+           surface->GetImageHeight() != h) return;
+        if(surface->GetMaskPixel(0, 0) && surface->GetMaskPixel(w - 1, 0) &&
+           surface->GetMaskPixel(0, h - 1) && surface->GetMaskPixel(w - 1, h - 1))
+            return;
+        auto *image = root->GetMainImage();
+        if(!image->Is32BPP()) return;
+        // An opaque client's alpha channel is unused and may vary after
+        // resizing its bitmap. Only the RGB plane describes the fill.
+        const auto fill = image->GetPoint(0, 0) & 0xffffffu;
+        for(int y = 0; y < h; ++y) {
+            auto *row = static_cast<const uint32_t *>(image->GetScanLine(y));
+            if(!row || !std::all_of(row, row + w, [fill](uint32_t c) {
+                return (c & 0xffffffu) == fill;
+            }))
+                return;
+        }
+        backdrop = std::make_unique<tTVPBaseTexture>(w, h);
+    }
+
+    void refreshBackdrop() {
+        if(!g_layered_windows || !window->GetDrawDevice()) return;
+        auto *root = window->GetDrawDevice()->GetPrimaryLayer();
+        if(!root) return;
+        // Only inspect the client bitmap on a new surface. Animation ticks
+        // can then copy the latest parent region directly on the GPU.
+        if(root != primary || root->GetWidth() != primaryWidth ||
+           root->GetHeight() != primaryHeight) {
+            primary = root;
+            primaryWidth = root->GetWidth();
+            primaryHeight = root->GetHeight();
+            backdrop.reset();
+            prepareBackdrop(root);
+        }
+        if(!backdrop) return;
+        const int w = backdrop->GetWidth(), h = backdrop->GetHeight();
+        const int x = (background->GetWidth() - w) / 2;
+        const int y = (background->GetHeight() - h) / 2;
+        auto *dst = backdrop->GetTexture();
+        const tTVPRect rect(0, 0, w, h);
+        auto *gpu = dynamic_cast<GodotTexture2D *>(dst);
+        if(!gpu || !g_host_prefer_gpu_frame || !gpu->EnsureGpuHandle() ||
+           !background->EnsureGpuHandle() || !background->UploadCpuToGpu(false) ||
+           !gpu->CopyGpuFrom(background.get(), rect, tTVPRect(x, y, x + w, y + h))) {
+            auto *row = static_cast<const uint32_t *>(background->GetScanLineForRead(y));
+            if(!row) return;
+            dst->Update(row + x, TVPTextureFormat::RGBA, background->GetPitch(), rect);
+        }
+        root->Update();
+    }
+
+    static bool copy(GodotTexture2D &dst, iTVPTexture2D *src, const tTVPRect &rect) {
+        if(src->GetFormat() != TVPTextureFormat::RGBA) return false;
+        if(auto *gpu = dynamic_cast<GodotTexture2D *>(src);
+           gpu && g_host_prefer_gpu_frame && gpu->EnsureGpuHandle() &&
+           gpu->UploadCpuToGpu(false) && dst.EnsureGpuHandle() &&
+           dst.CopyGpuFrom(gpu, rect, tTVPRect(0, 0, src->GetWidth(), src->GetHeight())))
+            return true;
+        auto *pixels = src->GetPixelData();
+        if(!pixels) return false;
+        dst.Update(pixels, TVPTextureFormat::RGBA, src->GetPitch(), rect);
+        return true;
+    }
+
+    void capture(iTVPTexture2D *src) {
+        const int w = src->GetWidth(), h = src->GetHeight();
+        if(!w || !h || !window) return;
+        if(!background || background->GetWidth() != w || background->GetHeight() != h) {
+            background = std::make_unique<GodotTexture2D>(
+                nullptr, 0, w, h, TVPTextureFormat::RGBA);
+            frame.reset();
+            backdrop.reset();
+            primary = nullptr;
+        }
+        if(!copy(*background, src, tTVPRect(0, 0, w, h))) {
+            background.reset();
+            backdrop.reset();
+            primary = nullptr;
+            return;
+        }
+        refreshBackdrop();
+        window->RequestUpdate();
+    }
+
+    iTVPTexture2D *compose(iTVPTexture2D *dialog) {
+        bounds = tTVPRect(0, 0, 0, 0);
+        if(!background) return dialog;
+        const int w = background->GetWidth(), h = background->GetHeight();
+        const int dw = dialog->GetWidth(), dh = dialog->GetHeight();
+        if(dw > w || dh > h || (dw == w && dh == h)) return dialog;
+        const int x = (w - dw) / 2, y = (h - dh) / 2;
+        const tTVPRect target(x, y, x + dw, y + dh);
+        if(!frame)
+            frame = std::make_unique<GodotTexture2D>(
+                nullptr, 0, w, h, TVPTextureFormat::RGBA);
+        if(!copy(*frame, background.get(), tTVPRect(0, 0, w, h)) ||
+           !copy(*frame, dialog, target))
+            return dialog;
+        bounds = target;
+        return frame.get();
+    }
+
+    tTVPRect viewport(const tTVPRect &surface) const {
+        if(bounds.is_empty()) return surface;
+        const auto x = [&](int v) {
+            return surface.left + int(int64_t(v) * surface.get_width() / frame->GetWidth());
+        };
+        const auto y = [&](int v) {
+            return surface.top + int(int64_t(v) * surface.get_height() / frame->GetHeight());
+        };
+        return tTVPRect(x(bounds.left), y(bounds.top), x(bounds.right), y(bounds.bottom));
+    }
+};
+HostModal *g_modal = nullptr;
 
 struct HostTextInputState {
     tTJSNI_Window *owner = nullptr;
@@ -289,6 +445,10 @@ void RegisterHostWindow(tTJSNI_Window *owner) {
 }
 
 void UnregisterHostWindow(tTJSNI_Window *owner) {
+    for(auto *modal = g_modal; modal; modal = modal->previous) {
+        if(modal->window == owner) modal->window = nullptr;
+        if(modal->parent == owner) modal->parent = nullptr;
+    }
     if(owner == nullptr)
         return;
     g_host_window_owners.erase(
@@ -673,7 +833,19 @@ void ApplyDrawDeviceSurfaceRect(iTVPDrawDevice *dd, const tTVPRect &rect,
 
 }
 
+void TVPHostEnableLayeredWindows(bool enabled) {
+    g_layered_windows = enabled;
+}
+
+tTVPBaseTexture *TVPHostModalBackdrop(const tTJSNI_BaseLayer *layer) {
+    for(auto *modal = g_modal; modal; modal = modal->previous)
+        if(modal->window && modal->primary == layer)
+            return modal->backdrop.get();
+    return nullptr;
+}
+
 tTJSNI_Window *TVPGetHostWindow() {
+    if(g_modal) return g_modal->window;
     for(auto it = g_host_window_owners.rbegin();
         it != g_host_window_owners.rend(); ++it) {
         if((*it)->CanDeliverEvents())
@@ -822,6 +994,7 @@ extern "C" void TVPHostResetForGameSession() {
         g_host_video_overlay_right = 0;
         g_host_video_overlay_bottom = 0;
     }
+    g_layered_windows = false;
     g_host_window_owners.clear();
     g_postDrawHook = nullptr;
     spdlog::info("Host render state reset for next game session");
@@ -1029,25 +1202,44 @@ public:
     }
 
     void ShowWindowAsModal() override {
-        // The engine runs on the host UI thread, so returning immediately
-        // would make Window.showModal() read its default result and destroy
-        // the dialog. Use the platform's nested modal loop instead. This is
-        // also usable on mobile, where the platform implementation keeps its
-        // native run loop alive while waiting for the selected button.
-        const ttstr prompt = TJS_W("Continue with this operation?");
-        const ttstr caption = caption_.empty()
-                                  ? ttstr(TJS_W("Confirmation"))
-                                  : ttstr(caption_.c_str());
-        const bool accepted =
-            TVPShowSimpleMessageBoxYesNo(prompt, caption) == 0;
+        if(!owner_ || closing_) return;
+        for(auto *m = g_modal; m; m = m->previous)
+            if(m->window == owner_)
+                throw Exception(TJS_W("Window is already modal"));
 
-        if(owner_ != nullptr) {
-            if(iTJSDispatch2 *script_owner = owner_->GetOwnerNoAddRef()) {
-                tTJSVariant value(accepted ? 1 : 0);
-                script_owner->PropSet(TJS_MEMBERENSURE, TJS_W("result"),
-                                      nullptr, &value, script_owner);
+        // The caller may immediately inspect the dialog's fields and
+        // invalidate it when showModal returns. Keep the real TJS invocation
+        // suspended while the host continues to draw and route input.
+        visible_ = false;
+        HostModal modal{owner_, g_modal, TVPGetHostWindow()};
+        g_modal = &modal;
+        auto finish = [&] {
+            g_modal = modal.previous;
+            if(modal.window) modal.window->SetVisible(false);
+            TVPClearAllWindowInputEvents();
+            if(auto *loop = EngineLoop::GetInstance()) loop->ResetPointerState();
+            if(auto *window = TVPGetHostWindow()) window->RequestUpdate();
+        };
+        try {
+            if(auto *loop = EngineLoop::GetInstance()) loop->ResetPointerState();
+            modal.window->SetVisible(true);
+            if(modal.parent) {
+                modal.parent->UpdateContent();
+                if(modal.parent && !modal.background)
+                    modal.parent->DeliverDrawDeviceShow();
             }
+            if(modal.window) modal.window->UpdateContent();
+            while(modal.window && modal.window->GetVisible() && !TVPTerminated) {
+                if(!TVPYieldHostModal())
+                    throw EAbort(TJS_W("Session closed"));
+                if(modal.window && modal.window->GetVisible())
+                    Application->Run();
+            }
+        } catch(...) {
+            finish();
+            throw;
         }
+        finish();
     }
 
     bool GetVisible() override { return visible_; }
@@ -1100,9 +1292,20 @@ public:
     }
 
     void UpdateDrawBuffer(iTVPTexture2D *tex) override {
-        // Background windows can still redraw while a setup window is open.
-        // Only publish the window that receives the host's input.
-        if(!owner_ || owner_ != TVPGetHostWindow()) return;
+        if(!tex || !owner_) return;
+        if(owner_ != TVPGetHostWindow()) {
+            // Background windows can repaint while their caller is suspended.
+            // Forward changes through the modal stack without presenting a
+            // bare parent frame or changing keyboard/pointer ownership.
+            for(auto *child = g_modal; child; child = child->previous) {
+                if(child->parent != owner_) continue;
+                if(child->previous) tex = child->previous->compose(tex);
+                child->capture(tex);
+                return;
+            }
+            return;
+        }
+        if(g_modal) tex = g_modal->compose(tex);
 #if !defined(KRKR_ENABLE_GPU_BRIDGE)
         if (!tex || !owner_) return;
         const tjs_uint tw = tex->GetWidth();
@@ -1113,7 +1316,8 @@ public:
         tjs_int surface_h = 0;
         GetHostSurfaceSize(static_cast<tjs_int>(tw), static_cast<tjs_int>(th),
                            surface_w, surface_h);
-        const tTVPRect surface_rect = TVPGetHostViewport(tw, th, surface_w, surface_h);
+        const auto surface_fit = TVPGetHostViewport(tw, th, surface_w, surface_h);
+        const auto surface_rect = g_modal ? g_modal->viewport(surface_fit) : surface_fit;
 
         if(g_host_prefer_gpu_frame && !HasHostVideoOverlayFrame()) {
         if(auto *godot_tex = dynamic_cast<GodotTexture2D *>(tex);
@@ -1169,7 +1373,8 @@ public:
         tjs_int surface_h = 0;
         GetHostSurfaceSize(static_cast<tjs_int>(tw), static_cast<tjs_int>(th),
                            surface_w, surface_h);
-        const tTVPRect surface_rect = TVPGetHostViewport(tw, th, surface_w, surface_h);
+        const auto surface_fit = TVPGetHostViewport(tw, th, surface_w, surface_h);
+        const auto surface_rect = g_modal ? g_modal->viewport(surface_fit) : surface_fit;
 
         if(HasHostVideoOverlayFrame()) {
             StoreLatestCpuFrameFromTexture(tex);
@@ -1545,6 +1750,10 @@ public:
 
 private:
     void PerformActualClose() {
+        if(g_modal && g_modal->window == owner_) {
+            SetVisible(false);
+            return;
+        }
         closing_ = true;
         spdlog::debug("HostWindowLayer::Close performing close");
         if(owner_ == TVPMainWindow) {

@@ -8,6 +8,7 @@ endif()
 set(ENVIRON_PATH ${CMAKE_CURRENT_LIST_DIR})
 set(ENVIRON_SOURCE_FILES
     ${ENVIRON_PATH}/Application.cpp
+    ${ENVIRON_PATH}/HostScriptLoop.cpp
     ${ENVIRON_PATH}/DetectCPU.cpp
     ${ENVIRON_PATH}/DumpSend.cpp
     ${ENVIRON_PATH}/EngineBootstrap.cpp
