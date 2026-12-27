@@ -80,10 +80,100 @@ void TVPStopHostScriptLoop() {
     loop = {};
 }
 #else
-// Web builds do not enable Asyncify.
-void TVPRunHostScriptStep(void (*step)()) { step(); }
-bool TVPYieldHostModal() {
-    throw std::runtime_error("Window.showModal requires stack switching");
+// Godot loads this code as a pthread-enabled Wasm side module. The main
+// module does not provide Asyncify. Park the actual script stack on one
+// worker and hand execution back to the host at the same yield points as
+// native builds. The two threads must never dispatch the VM concurrently.
+#include <condition_variable>
+#include <mutex>
+#include <pthread.h>
+
+namespace {
+struct WebScriptLoop {
+    pthread_t thread{};
+    std::mutex mutex;
+    std::condition_variable changed;
+    void (*step)() = nullptr;
+    std::exception_ptr error;
+    bool started = false;
+    bool running = false;
+    bool stopping = false;
+
+    static void *run(void *data) {
+        auto &loop = *static_cast<WebScriptLoop *>(data);
+        std::unique_lock<std::mutex> lock(loop.mutex);
+        while(!loop.stopping) {
+            loop.changed.wait(lock, [&loop] { return loop.running || loop.stopping; });
+            if(loop.stopping) break;
+            auto invoke = loop.step;
+            lock.unlock();
+            try {
+                invoke();
+            } catch(...) {
+                loop.error = std::current_exception();
+            }
+            lock.lock();
+            loop.step = nullptr;
+            loop.running = false;
+            loop.changed.notify_one();
+        }
+        return nullptr;
+    }
+
+    bool wait(std::unique_lock<std::mutex> &lock) {
+        running = false;
+        changed.notify_one();
+        changed.wait(lock, [this] { return running || stopping; });
+        return !stopping;
+    }
+
+    void start() {
+        pthread_attr_t attr;
+        if(pthread_attr_init(&attr) != 0)
+            throw std::runtime_error("Cannot initialize script thread attributes");
+        int result = pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
+        if(!result) result = pthread_create(&thread, &attr, run, this);
+        pthread_attr_destroy(&attr);
+        if(result) throw std::runtime_error("Cannot create KiriKiri script thread");
+        started = true;
+    }
+};
+WebScriptLoop loop;
 }
-void TVPStopHostScriptLoop() {}
+
+void TVPRunHostScriptStep(void (*step)()) {
+    std::unique_lock<std::mutex> lock(loop.mutex);
+    if(!loop.started) loop.start();
+    if(pthread_equal(pthread_self(), loop.thread)) {
+        lock.unlock();
+        step();
+        return;
+    }
+    if(!loop.step) loop.step = step;
+    loop.running = true;
+    loop.changed.notify_one();
+    loop.changed.wait(lock, [] { return !loop.running; });
+    if(loop.error)
+        std::rethrow_exception(std::exchange(loop.error, nullptr));
+}
+
+bool TVPYieldHostModal() {
+    std::unique_lock<std::mutex> lock(loop.mutex);
+    if(!loop.started || !pthread_equal(pthread_self(), loop.thread))
+        throw std::runtime_error("Cannot suspend outside a KiriKiri script step");
+    return loop.wait(lock);
+}
+
+void TVPStopHostScriptLoop() {
+    std::unique_lock<std::mutex> lock(loop.mutex);
+    if(!loop.started) return;
+    loop.stopping = true;
+    loop.changed.notify_one();
+    lock.unlock();
+    pthread_join(loop.thread, nullptr);
+    lock.lock();
+    loop.started = false;
+    loop.stopping = false;
+    loop.error = nullptr;
+}
 #endif
