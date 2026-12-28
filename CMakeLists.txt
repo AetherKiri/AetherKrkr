@@ -10,9 +10,6 @@ cmake_minimum_required(VERSION 3.28)
 #       expose these headers to their consumers, and engine sources resolve
 #       TVPTransformText/TVPPrefetchText against the host library across the
 #       DSO boundary (Phase 2d link flip).
-#   KRKR2_PSDFILE_PACKAGE_ROOT
-#       The psdfile adapter package (a submodule of the consuming checkout)
-#       that the psdfile plugin compiles against.
 #
 # AETHERKIRI_INTERNAL_ENABLED, BUILD_GPU_BRIDGE and the
 # aetherinternal_extend_* commands (when the private package is available)
@@ -26,11 +23,6 @@ if(NOT DEFINED KRKR2_ENGINE_ABI_INCLUDE_DIR)
     message(FATAL_ERROR
         "krkr2 requires KRKR2_ENGINE_ABI_INCLUDE_DIR: point it at the "
         "engine_api include directory of an AetherKiri checkout")
-endif()
-if(NOT DEFINED KRKR2_PSDFILE_PACKAGE_ROOT)
-    message(FATAL_ERROR
-        "krkr2 requires KRKR2_PSDFILE_PACKAGE_ROOT: point it at the psdfile "
-        "package of an AetherKiri checkout")
 endif()
 
 project(krkr2)

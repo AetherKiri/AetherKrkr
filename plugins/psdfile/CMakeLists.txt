@@ -3,7 +3,11 @@ project(psdfile)
 
 set(PSDPARSE_BUILD_PYTHON OFF CACHE BOOL "" FORCE)
 set(PSDPARSE_BUILD_CLI OFF CACHE BOOL "" FORCE)
-include("${KRKR2_PSDFILE_PACKAGE_ROOT}/cmake/Psdparse.cmake")
+set(PSDPARSE_SOURCE_DIR "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share/psdparse-source")
+if(NOT EXISTS "${PSDPARSE_SOURCE_DIR}/psdparse/psdparse.h")
+    message(FATAL_ERROR "Install the psdparse-source overlay port for ${VCPKG_TARGET_TRIPLET}.")
+endif()
+add_subdirectory("${PSDPARSE_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/psdparse")
 include("${CMAKE_CURRENT_LIST_DIR}/PreparePsdparse.cmake")
 krkr2_prepare_psdparse("${PSDPARSE_SOURCE_DIR}")
 
