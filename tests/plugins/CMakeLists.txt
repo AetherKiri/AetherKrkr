@@ -100,6 +100,13 @@ target_link_libraries(gles-load-order PRIVATE Catch2::Catch2 krkr2core
     ${_KRKR2PLUGIN_LINK_ITEM})
 catch_discover_tests(gles-load-order)
 
+# Exercise static registration and unload without sharing the other plugin tests' TJS world.
+add_executable(psdfile-contract main.cpp psdfile.cpp
+    ${_ENGINE_API_TEXT_TRANSFORM_SOURCE})
+target_link_libraries(psdfile-contract PRIVATE Catch2::Catch2 krkr2core
+    ${_KRKR2PLUGIN_LINK_ITEM} psdparse)
+catch_discover_tests(psdfile-contract)
+
 add_executable(layer-pointer-gesture main.cpp layer-pointer-gesture.cpp
     ${_ENGINE_API_TEXT_TRANSFORM_SOURCE})
 target_link_libraries(layer-pointer-gesture PRIVATE Catch2::Catch2 krkr2core
