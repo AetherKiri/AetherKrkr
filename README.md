@@ -16,6 +16,7 @@ providing:
   and utils core modules expose these headers to their consumers, and engine
   sources resolve `TVPTransformText`/`TVPPrefetchText` against the host
   library across the DSO boundary.
+- The host supplies `aether_openal_device_follower` from `bridge/openal` so all renderers share one default output callback.
 - Aether’s `psdfile-source` and `psdparse-source` vcpkg ports supply the matching [wamsoft TJS bindings](https://github.com/wamsoft/psdfile) and [PSD parser](https://github.com/wamsoft/psdparse). The host keeps the `psd.dll` registration and adapts KiriKiri streams for synchronized, lazy layer reads. The upstream TJS reference is installed in `share/psdfile-source/<revision>/manual.tjs`.
 
 The integration glue (the `aether_krkr2_runtime` legacy-services host, the
