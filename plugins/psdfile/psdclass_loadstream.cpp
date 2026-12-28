@@ -6,6 +6,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <utility>
 
 namespace {
 
@@ -14,10 +15,8 @@ namespace {
 // references the PSD, so the underlying stream must be owned here as well.
 class TJSBinaryStreamSource final : public psd::StreamReader::Source {
 public:
-    TJSBinaryStreamSource(tTJSBinaryStream *stream, size_t total_size) :
-        stream_(stream), total_size_(total_size) {}
-
-    ~TJSBinaryStreamSource() override { delete stream_; }
+    TJSBinaryStreamSource(std::unique_ptr<tTJSBinaryStream> stream, size_t total_size) :
+        stream_(std::move(stream)), total_size_(total_size) {}
 
     size_t size() const override { return total_size_; }
 
@@ -42,7 +41,7 @@ public:
     }
 
 private:
-    tTJSBinaryStream *stream_;
+    std::unique_ptr<tTJSBinaryStream> stream_;
     size_t total_size_;
     std::mutex mutex_;
 };
@@ -53,7 +52,7 @@ bool PSD::loadStream(const ttstr &filename) {
     clearData();
     isLoaded = false;
 
-    tTJSBinaryStream *stream = TVPCreateStream(filename, TJS_BS_READ);
+    std::unique_ptr<tTJSBinaryStream> stream(TVPCreateStream(filename, TJS_BS_READ));
     if(stream == nullptr) {
         return false;
     }
@@ -61,12 +60,11 @@ bool PSD::loadStream(const ttstr &filename) {
     const tjs_uint64 stream_size = stream->GetSize();
     if(stream_size == 0 ||
        stream_size > static_cast<tjs_uint64>(std::numeric_limits<int>::max())) {
-        delete stream;
         return false;
     }
 
     auto source = std::make_shared<TJSBinaryStreamSource>(
-        stream, static_cast<size_t>(stream_size));
+        std::move(stream), static_cast<size_t>(stream_size));
     psd::StreamReader reader(source);
     isLoaded = loadFromReader(reader);
     if(!isLoaded) {

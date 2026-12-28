@@ -1,39 +1,32 @@
 cmake_minimum_required(VERSION 3.19)
-project(psdfile)
+project(psdfile LANGUAGES CXX)
 
 set(PSDPARSE_BUILD_PYTHON OFF CACHE BOOL "" FORCE)
 set(PSDPARSE_BUILD_CLI OFF CACHE BOOL "" FORCE)
-set(PSDPARSE_SOURCE_DIR "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share/psdparse-source")
-if(NOT EXISTS "${PSDPARSE_SOURCE_DIR}/psdparse/psdparse.h")
-    message(FATAL_ERROR "Install the psdparse-source overlay port for ${VCPKG_TARGET_TRIPLET}.")
-endif()
+find_package(psdfile-source CONFIG REQUIRED)
+find_package(psdparse-source CONFIG REQUIRED)
 add_subdirectory("${PSDPARSE_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/psdparse")
-include("${CMAKE_CURRENT_LIST_DIR}/PreparePsdparse.cmake")
-krkr2_prepare_psdparse("${PSDPARSE_SOURCE_DIR}")
 
-add_library(${PROJECT_NAME} STATIC)
+# Keep the archive names and paths consumed by the iOS packager.
+add_library(psdfile STATIC
+    plugin.cpp
+    psdclass_loadstream.cpp
+    "${PSDFILE_SOURCE_DIR}/psdclass.cpp"
+    "${PSDFILE_SOURCE_DIR}/psdclass_meta.cpp"
+    "${PSDFILE_SOURCE_DIR}/psdclass_render.cpp"
+    "${PSDFILE_SOURCE_DIR}/LicensesGen.cpp")
+target_include_directories(psdfile PRIVATE "${PSDFILE_SOURCE_DIR}")
+target_link_libraries(psdfile PRIVATE krkr2plugin psdparse)
 
-# windows.h (pulled in via psdclass.h/psdparse.h) defines min/max macros that
-# mangle std::min and std::numeric_limits<...>::max() in psdclass_loadstream.
-# Define NOMINMAX before any header include on this MSVC target.
+# Scope the standalone plugin's ABI aliases to these translation units.
 if(MSVC)
-    target_compile_definitions(${PROJECT_NAME} PRIVATE NOMINMAX)
+    target_compile_definitions(psdfile PRIVATE NOMINMAX)
+    target_compile_options(psdfile PRIVATE "/FI${CMAKE_CURRENT_SOURCE_DIR}/compat.h" /utf-8)
+else()
+    target_compile_options(psdfile PRIVATE -include "${CMAKE_CURRENT_SOURCE_DIR}/compat.h")
 endif()
 
-target_sources(${PROJECT_NAME} PRIVATE
-    main.cpp
-    psdclass.cpp
-    psdclass_loadstream.cpp
-)
-
-target_link_libraries(${PROJECT_NAME} PRIVATE krkr2plugin psdparse)
-
-# PSD metadata/layer decoding is used by stand-image updates. Keep Debug
-# symbols while optimizing both the adapter and the pure C++ parser; no pixel
-# format or compositing path is changed.
 if(CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT MSVC)
-    target_compile_options(${PROJECT_NAME} PRIVATE -O2)
-    if(TARGET psdparse)
-        target_compile_options(psdparse PRIVATE -O2)
-    endif()
+    target_compile_options(psdfile PRIVATE -O2)
+    target_compile_options(psdparse PRIVATE -O2)
 endif()
