@@ -16,8 +16,7 @@ providing:
   and utils core modules expose these headers to their consumers, and engine
   sources resolve `TVPTransformText`/`TVPPrefetchText` against the host
   library across the DSO boundary.
-- `KRKR2_PSDFILE_PACKAGE_ROOT` — the `psdfile` adapter package (a submodule
-  of the consuming checkout) that the psdfile plugin compiles against.
+- The `psdparse-source` vcpkg overlay port supplies the pinned C++ sources for the built-in PSD plugin. Compatibility changes are applied in the build tree.
 
 The integration glue (the `aether_krkr2_runtime` legacy-services host, the
 engine_api dispatch layer, the Godot extension) stays in the AetherKiri

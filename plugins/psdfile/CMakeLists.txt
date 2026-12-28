@@ -1,28 +1,15 @@
 cmake_minimum_required(VERSION 3.19)
 project(psdfile)
 
-# The psdfile adapter package is a submodule of the consuming AetherKiri
-# checkout; its path is injected via KRKR2_PSDFILE_PACKAGE_ROOT.
-set(AETHERKIRI_PSDFILE_PACKAGE_ROOT
-    "${KRKR2_PSDFILE_PACKAGE_ROOT}")
-set(AETHERKIRI_PSDPARSE_ROOT
-    "${AETHERKIRI_PSDFILE_PACKAGE_ROOT}/external/psdparse")
-
-if(NOT EXISTS "${AETHERKIRI_PSDFILE_PACKAGE_ROOT}/psdclass.cpp" OR
-   NOT EXISTS "${AETHERKIRI_PSDPARSE_ROOT}/CMakeLists.txt")
-    message(FATAL_ERROR
-        "The psdfile package referenced by KRKR2_PSDFILE_PACKAGE_ROOT is "
-        "incomplete; in an AetherKiri checkout run: "
-        "git submodule update --init --recursive packages/psdfile")
-endif()
-
 set(PSDPARSE_BUILD_PYTHON OFF CACHE BOOL "" FORCE)
 set(PSDPARSE_BUILD_CLI OFF CACHE BOOL "" FORCE)
-add_subdirectory(
-    "${AETHERKIRI_PSDPARSE_ROOT}"
-    "${CMAKE_CURRENT_BINARY_DIR}/psdparse")
+set(PSDPARSE_SOURCE_DIR "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share/psdparse-source")
+if(NOT EXISTS "${PSDPARSE_SOURCE_DIR}/psdparse/psdparse.h")
+    message(FATAL_ERROR "Install the psdparse-source overlay port for ${VCPKG_TARGET_TRIPLET}.")
+endif()
+add_subdirectory("${PSDPARSE_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/psdparse")
 include("${CMAKE_CURRENT_LIST_DIR}/PreparePsdparse.cmake")
-krkr2_prepare_psdparse("${AETHERKIRI_PSDPARSE_ROOT}")
+krkr2_prepare_psdparse("${PSDPARSE_SOURCE_DIR}")
 
 add_library(${PROJECT_NAME} STATIC)
 
@@ -39,8 +26,6 @@ target_sources(${PROJECT_NAME} PRIVATE
     psdclass_loadstream.cpp
 )
 
-target_include_directories(${PROJECT_NAME} PRIVATE
-    "${AETHERKIRI_PSDPARSE_ROOT}")
 target_link_libraries(${PROJECT_NAME} PRIVATE krkr2plugin psdparse)
 
 # PSD metadata/layer decoding is used by stand-image updates. Keep Debug
