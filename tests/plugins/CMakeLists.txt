@@ -136,6 +136,23 @@ target_link_libraries(host-window-input PRIVATE Catch2::Catch2 krkr2core
     ${_KRKR2PLUGIN_LINK_ITEM})
 catch_discover_tests(host-window-input)
 
+if(UNIX AND NOT EMSCRIPTEN)
+    # Exercise the Android and Web script loop independently of the desktop
+    # engine's coroutine backend.
+    find_package(Threads REQUIRED)
+    add_executable(threaded-script-loop threaded-script-loop.cpp
+        "${KRKR2_TESTS_ROOT}/core/environ/HostScriptLoop.cpp"
+        "${KRKR2_TESTS_ROOT}/core/visual/godot/GodotGpuBridge.cpp")
+    target_compile_features(threaded-script-loop PRIVATE cxx_std_17)
+    target_compile_definitions(threaded-script-loop PRIVATE KRKR_USE_PTHREAD_SCRIPT_LOOP)
+    target_include_directories(threaded-script-loop PRIVATE
+        "${KRKR2_TESTS_ROOT}/core/environ"
+        "${KRKR2_ENGINE_ABI_INCLUDE_DIR}")
+    target_link_libraries(threaded-script-loop PRIVATE Threads::Threads)
+    add_test(NAME threaded-script-loop COMMAND threaded-script-loop)
+    set_tests_properties(threaded-script-loop PROPERTIES TIMEOUT 20)
+endif()
+
 # Exercise the script callback contract without fonts, a window, or GPU state.
 add_executable(textrender-edge-shadow main.cpp textrender-edge-shadow.cpp
     ${_ENGINE_API_TEXT_TRANSFORM_SOURCE})

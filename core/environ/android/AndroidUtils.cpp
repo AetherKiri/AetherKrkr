@@ -367,23 +367,6 @@ private:
     unzFile zipFile{};
 };
 
-std::string TVPGetDeviceLanguage() {
-    // use pure jni to avoid java code
-    JniMethodInfo methodInfo;
-    if(!JniHelper::getStaticMethodInfo(methodInfo, "java/util/Locale",
-                                       "getDefault", "()Ljava/util/Locale;"))
-        return "";
-    jobject LocaleObj = methodInfo.env->CallStaticObjectMethod(
-        methodInfo.classID, methodInfo.methodID);
-    if(!JniHelper::getMethodInfo(methodInfo, "java/util/Locale", "getLanguage",
-                                 "()Ljava/lang/String;"))
-        return "";
-    jstring languageID = (jstring)methodInfo.env->CallObjectMethod(
-        LocaleObj, methodInfo.methodID);
-    methodInfo.env->DeleteLocalRef(methodInfo.classID);
-    return JniHelper::jstring2string(languageID);
-}
-
 std::string TVPGetPackageVersionString() {
     JniMethodInfo methodInfo;
     if(JniHelper::getStaticMethodInfo(methodInfo, KR2ActJavaPath, "GetVersion",
@@ -1417,26 +1400,51 @@ bool TVPWriteDataToFile(const ttstr &filepath, const void *data,
     return TVPWriteDataToFileJava(filename, data, size);
 }
 
+namespace {
+
+std::string TakeLanguageString(JNIEnv *env, jstring value) {
+    std::string result;
+    if(!env->ExceptionCheck() && value)
+        result = JniHelper::jstring2string(value);
+    ClearJniException(env);
+    DeleteLocalRefIf(env, value);
+    return result;
+}
+
+} // namespace
+
+std::string TVPGetDeviceLanguage() {
+    JniMethodInfo info;
+    // Embedded hosts have no KR2Activity.
+    if(!JniHelper::getStaticMethodInfo(info, "java/util/Locale", "getDefault",
+                                       "()Ljava/util/Locale;"))
+        return {};
+    auto *env = info.env;
+    jobject locale = env->CallStaticObjectMethod(info.classID, info.methodID);
+    jstring language = nullptr;
+    if(!env->ExceptionCheck() && locale) {
+        auto method = env->GetMethodID(info.classID, "getLanguage",
+                                       "()Ljava/lang/String;");
+        if(method)
+            language = static_cast<jstring>(env->CallObjectMethod(locale, method));
+    }
+    env->DeleteLocalRef(info.classID);
+    DeleteLocalRefIf(env, locale);
+    return TakeLanguageString(env, language);
+}
+
 std::string TVPGetCurrentLanguage() {
-    JniMethodInfo t;
-    std::string ret("");
-
-    if(JniHelper::getStaticMethodInfo(t, "org/tvp/kirikiri2/KR2Activity",
-                                      "getLocaleName",
+    JniMethodInfo info;
+    if(JniHelper::getStaticMethodInfo(info, KR2ActJavaPath, "getLocaleName",
                                       "()Ljava/lang/String;")) {
-        jstring str =
-            (jstring)t.env->CallStaticObjectMethod(t.classID, t.methodID);
-        t.env->DeleteLocalRef(t.classID);
-        ret = JniHelper::jstring2string(str);
-        t.env->DeleteLocalRef(str);
+        auto name = static_cast<jstring>(
+            info.env->CallStaticObjectMethod(info.classID, info.methodID));
+        info.env->DeleteLocalRef(info.classID);
+        auto result = TakeLanguageString(info.env, name);
+        if(!result.empty()) return result;
     }
 
-    // Fallback for embedded host mode: use standard Java Locale API
-    if(ret.empty()) {
-        ret = TVPGetDeviceLanguage();
-    }
-
-    return ret;
+    return TVPGetDeviceLanguage();
 }
 
 void TVPExitApplication(int code) {

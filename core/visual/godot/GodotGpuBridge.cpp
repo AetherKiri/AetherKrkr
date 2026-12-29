@@ -1,6 +1,10 @@
 #include "GodotGpuBridge.h"
 
 #include <cstddef>
+#if defined(__ANDROID__) || defined(KRKR_USE_PTHREAD_SCRIPT_LOOP)
+#include "HostScriptLoop.h"
+#include <type_traits>
+#endif
 
 namespace {
 TVPGodotGpuBridgeCallbacks g_callbacks{};
@@ -10,6 +14,26 @@ bool g_batch_registered = false;
 TVPGodotGpuExternalTextureCallbacks g_external_texture_callbacks{};
 bool g_external_texture_registered = false;
 thread_local uint32_t g_batch_scope_depth = 0;
+
+#if defined(__ANDROID__) || defined(KRKR_USE_PTHREAD_SCRIPT_LOOP)
+// Only operations that can block on the render thread need a round trip.
+// Keep each original callback alongside the single registered bridge.
+template <auto Member, typename Table>
+void DispatchOnScriptHost(Table &table) {
+    auto &callback = table.*Member;
+    using Callback = std::decay_t<decltype(callback)>;
+    static Callback original;
+    static const Callback dispatch = [](auto... args) {
+        decltype(original(args...)) result{};
+        TVPRunOnScriptHost([&] { result = original(args...); });
+        return result;
+    };
+    if (callback && callback != dispatch) {
+        original = callback;
+        callback = dispatch;
+    }
+}
+#endif
 } // namespace
 
 extern "C" void TVPGodotGpuBridgeRegister(
@@ -20,6 +44,12 @@ extern "C" void TVPGodotGpuBridgeRegister(
         return;
     }
     g_callbacks = *callbacks;
+#if defined(__ANDROID__) || defined(KRKR_USE_PTHREAD_SCRIPT_LOOP)
+    // Creating a texture may require synchronously clearing a recycled RID.
+    DispatchOnScriptHost<&TVPGodotGpuBridgeCallbacks::create_rgba>(g_callbacks);
+    DispatchOnScriptHost<&TVPGodotGpuBridgeCallbacks::read_rgba>(g_callbacks);
+    DispatchOnScriptHost<&TVPGodotGpuBridgeCallbacks::flush>(g_callbacks);
+#endif
     g_registered = true;
 }
 
@@ -89,6 +119,13 @@ extern "C" void TVPGodotGpuExternalTextureRegister(
         g_external_texture_callbacks.publish_native_write =
             callbacks->publish_native_write;
     }
+#if defined(__ANDROID__) || defined(KRKR_USE_PTHREAD_SCRIPT_LOOP)
+    using External = TVPGodotGpuExternalTextureCallbacks;
+    DispatchOnScriptHost<&External::import_android_hardware_buffer>(
+        g_external_texture_callbacks);
+    DispatchOnScriptHost<&External::prepare_for_native_write>(
+        g_external_texture_callbacks);
+#endif
     g_external_texture_registered =
         g_external_texture_callbacks.import_apple_pixel_buffer != nullptr ||
         g_external_texture_callbacks.import_android_hardware_buffer != nullptr;
