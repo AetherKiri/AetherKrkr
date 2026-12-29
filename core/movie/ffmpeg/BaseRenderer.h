@@ -106,6 +106,8 @@ public:
         return -1;
     }
 
+    virtual int GetPendingPictures() { return 0; }
+
     // Feature support
     //  virtual bool SupportsMultiPassRendering() { return false; }
     //   virtual bool Supports(ERENDERFEATURE feature) { return false;

@@ -299,13 +299,13 @@ void MoviePlayerLayer::OnPlayEvent(KRMovieEvent msg, void *p) {
         GetFrame(&frame);
         ev.LParam = frame;
         m_pCallbackWin->PostEvent(ev);
-    } else if(msg == KRMovieEvent::Ended) {
+    } else if(msg == KRMovieEvent::Ended || msg == KRMovieEvent::Looped) {
         if(VideoTraceEnabled())
             spdlog::info("MoviePlayerLayer OnPlayEvent ended callback={}",
                          static_cast<const void *>(m_pCallbackWin));
         NativeEvent ev(WM_GRAPHNOTIFY);
         ev.WParam = EC_COMPLETE;
-        ev.LParam = 0;
+        ev.LParam = msg == KRMovieEvent::Looped;
         m_pCallbackWin->PostEvent(ev);
     }
 }

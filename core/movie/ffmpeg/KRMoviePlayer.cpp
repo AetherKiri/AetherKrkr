@@ -255,10 +255,10 @@ void TVPMoviePlayer::GetEnableVideoStreamNum(long *num) {
 
 int TVPMoviePlayer::WaitForBuffer(volatile std::atomic_bool &bStop,
                                   int timeout) {
+    std::unique_lock<std::mutex> lk(m_mtxPicture);
     int remainBuf = MAX_BUFFER_COUNT - m_usedPicture;
     if(remainBuf > 0)
         return remainBuf;
-    std::unique_lock<std::mutex> lk(m_mtxPicture);
     while(!bStop && MAX_BUFFER_COUNT <= m_usedPicture && timeout > 0) {
         timeout -= 10;
         m_condPicture.wait_for(lk, std::chrono::milliseconds(10));
@@ -274,6 +274,7 @@ void TVPMoviePlayer::Flush() {
     m_curpts = 0.0;
     m_usedPicture = 0;
     m_lastQueuedPicturePts = -1.0;
+    m_condPicture.notify_all();
 }
 
 void TVPMoviePlayer::FrameMove() { m_pPlayer->FrameMove(); }
@@ -299,23 +300,18 @@ int TVPMoviePlayer::AddVideoPicture(DVDVideoPicture &pic, int index) {
 
     const double pts = pic.pts / DVD_TIME_BASE;
     const double maxSubmitFps = VideoSubmitMaxFps();
-    if(maxSubmitFps > 0.0 && m_lastQueuedPicturePts >= 0.0 &&
-       pts - m_lastQueuedPicturePts < (1.0 / maxSubmitFps)) {
-        if(VideoTraceEnabled())
-            spdlog::info("MoviePlayer AddVideoPicture throttle pts={} last={} used={}",
-                         pts, m_lastQueuedPicturePts, m_usedPicture);
-        return MAX_BUFFER_COUNT - m_usedPicture;
-    }
-
-    if(m_usedPicture >= MAX_BUFFER_COUNT) {
-        std::unique_lock<std::mutex> lk(m_mtxPicture);
-        m_condPicture.wait(lk);
-    }
-    if(m_usedPicture >= MAX_BUFFER_COUNT) {
-        if(VideoTraceEnabled())
-            spdlog::info("MoviePlayer AddVideoPicture full pts={} used={}", pts,
-                         m_usedPicture);
-        return -1;
+    {
+        std::lock_guard<std::mutex> lk(m_mtxPicture);
+        if(maxSubmitFps > 0.0 && m_lastQueuedPicturePts >= 0.0 &&
+           pts - m_lastQueuedPicturePts < (1.0 / maxSubmitFps)) {
+            if(VideoTraceEnabled())
+                spdlog::info("MoviePlayer AddVideoPicture throttle pts={} last={} used={}",
+                             pts, m_lastQueuedPicturePts, m_usedPicture);
+            return MAX_BUFFER_COUNT - m_usedPicture;
+        }
+        // OutputPicture already retries with a deadline and honors aborts.
+        if(m_usedPicture >= MAX_BUFFER_COUNT)
+            return -1;
     }
 
     int srcWidth = pic.iWidth;
@@ -506,11 +502,11 @@ void VideoPresentOverlay::PresentPicture(float dt) {
 }
 
 void VideoPresentOverlay::OnContinuousCallback(tjs_uint64 tick) {
-    if(!m_usedPicture)
-        return;
     double curpts = m_pPlayer->GetClock() / DVD_TIME_BASE;
     {
         std::lock_guard<std::mutex> lk(m_mtxPicture);
+        if(!m_usedPicture)
+            return;
         BitmapPicture &picbuf = m_picture[m_curPicture];
         if(picbuf.pts > curpts)
             return;
@@ -579,12 +575,12 @@ void MoviePlayerOverlay::OnPlayEvent(KRMovieEvent msg, void *p) {
             ev.LParam = frame;
             m_pCallbackWin->PostEvent(ev);
         }
-    } else if(msg == KRMovieEvent::Ended) {
+    } else if(msg == KRMovieEvent::Ended || msg == KRMovieEvent::Looped) {
         if(VideoTraceEnabled())
             spdlog::info("MoviePlayer OnPlayEvent ended");
         NativeEvent ev(WM_GRAPHNOTIFY);
         ev.WParam = EC_COMPLETE;
-        ev.LParam = 0;
+        ev.LParam = msg == KRMovieEvent::Looped;
         m_pCallbackWin->PostEvent(ev);
     }
 }

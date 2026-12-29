@@ -26,6 +26,7 @@ add_executable(motionplayer-dll
     main.cpp
     runtime-shutdown.cpp
     motionplayer-dll.cpp
+    movie-playback.cpp
     psb-media.cpp
     registry.cpp
     kbad-data-pack.cpp

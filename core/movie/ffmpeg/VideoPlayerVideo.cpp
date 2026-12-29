@@ -174,7 +174,7 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo &hint,
 void CVideoPlayerVideo::CloseStream(bool bWaitForBuffers) {
     // wait until buffers are empty
     if(bWaitForBuffers && m_speed > 0) {
-        m_messageQueue.Put(new CDVDMsg(CDVDMsg::VIDEO_DRAIN), 0);
+        m_messageQueue.Put(new CDVDMsgVideoDrain(), 0);
         m_messageQueue.WaitUntilEmpty();
     }
 
@@ -213,6 +213,7 @@ void CVideoPlayerVideo::Process() {
 
     double pts = 0;
     double frametime = (double)DVD_TIME_BASE / m_fFrameRate;
+    bool drained = false;
 
     int iDropped = 0; // frames dropped in a row
     bool bRequestDrop = false;
@@ -248,7 +249,7 @@ void CVideoPlayerVideo::Process() {
             break;
         } else if(ret == MSGQ_TIMEOUT) {
             // if we only wanted priority messages, this isn't a stall
-            if(iPriority)
+            if(iPriority || drained)
                 continue;
 
             // check if decoder has produced some output
@@ -303,6 +304,7 @@ void CVideoPlayerVideo::Process() {
             // CDVDMsg::VIDEO_SET_ASPECT");
             m_fForcedAspectRatio = *((CDVDMsgDouble *)pMsg);
         } else if(pMsg->IsType(CDVDMsg::GENERAL_RESET)) {
+            drained = false;
             if(m_pVideoCodec)
                 m_pVideoCodec->Reset();
             m_picture.iFlags &= ~DVP_FLAG_ALLOCATED;
@@ -315,6 +317,7 @@ void CVideoPlayerVideo::Process() {
                                                // (CVideoPlayerVideo::Flush())
         {
             bool sync = static_cast<CDVDMsgBool *>(pMsg)->m_value;
+            drained = false;
             if(m_pVideoCodec)
                 m_pVideoCodec->Reset();
             m_picture.iFlags &= ~DVP_FLAG_ALLOCATED;
@@ -373,11 +376,24 @@ void CVideoPlayerVideo::Process() {
                 if(decoderState & VC_BUFFER)
                     break;
             }
+            // Do not synthesize still frames on timeout while the renderer
+            // is presenting the end of the stream.
+            drained = true;
+            auto *drain = static_cast<CDVDMsgVideoDrain *>(pMsg);
+            if(drain->serial) {
+                if((m_picture.iFlags & DVP_FLAG_ALLOCATED) &&
+                   m_picture.pts != DVD_NOPTS_VALUE) {
+                    drain->lastPts = m_picture.pts;
+                    drain->duration = m_picture.iDuration;
+                }
+                m_messageParent.Put(drain->AddRef());
+            }
         } else if(pMsg->IsType(CDVDMsg::GENERAL_PAUSE)) {
             m_paused = static_cast<CDVDMsgBool *>(pMsg)->m_value;
             //	CLog::Log(LOGDEBUG, "CVideoPlayerVideo -
             // CDVDMsg::GENERAL_PAUSE: %d", m_paused);
         } else if(pMsg->IsType(CDVDMsg::DEMUXER_PACKET)) {
+            drained = false;
             DemuxPacket *pPacket = ((CDVDMsgDemuxerPacket *)pMsg)->GetPacket();
             bool bPacketDrop = ((CDVDMsgDemuxerPacket *)pMsg)->GetPacketDrop();
 

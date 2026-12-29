@@ -175,6 +175,11 @@ public:
     int WaitForBuffer(volatile std::atomic_bool &bStop,
                       int timeout = 0) override;
 
+    int GetPendingPictures() override {
+        std::lock_guard<std::mutex> lock(m_mtxPicture);
+        return m_usedPicture;
+    }
+
     void Flush() override;
 
     bool IsPlaying() const { return m_pPlayer->IsPlaying(); }

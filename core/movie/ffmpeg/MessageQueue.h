@@ -97,8 +97,7 @@ public:
     bool IsDataBased() const;
 
 private:
-    std::mutex m_mtxEvent;
-    std::condition_variable m_hEvent;
+    std::condition_variable_any m_hEvent;
     CCriticalSection m_section;
 
     std::atomic<bool> m_bAbortRequest;

@@ -566,7 +566,12 @@ void tTJSNI_VideoOverlay::WndProc(NativeEvent &ev) {
                                     static_cast<const void *>(VideoOverlay));
                             if(Status == ssPlay) {
                                 if(Loop) {
-                                    Rewind();
+                                    // A silent whole-file loop may already
+                                    // be priming the next pass in the player.
+                                    if(!ev.LParam)
+                                        Rewind();
+                                    else if(EventFrame >= 0)
+                                        IsEventPast = false;
                                     FirePeriodEvent(
                                         perLoop); // fire period event
                                                   // by loop rewind
