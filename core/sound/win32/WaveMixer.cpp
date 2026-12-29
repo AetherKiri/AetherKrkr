@@ -15,6 +15,7 @@
 #ifdef __ANDROID__
 
 #include "oboe/Oboe.h"
+#include <memory>
 
 #endif
 
@@ -583,67 +584,60 @@ public:
 
 #ifdef __ANDROID__
 
-class tTVPAudioRendererOboe : public iTVPAudioRenderer,
-                              public oboe::AudioStreamCallback {
-    oboe::AudioStream *_oboeAudioStream = nullptr;
+class tTVPAudioRendererOboe : public iTVPAudioRenderer {
+    struct MixerCallback final : oboe::AudioStreamDataCallback {
+        tTVPAudioRendererOboe &renderer;
+
+        explicit MixerCallback(tTVPAudioRendererOboe &owner) : renderer(owner) {}
+
+        oboe::DataCallbackResult onAudioReady(oboe::AudioStream *, void *data,
+                                              int32_t frames) override {
+            const int len = renderer._frame_size * frames;
+            memset(data, 0, len);
+            renderer.FillBuffer(static_cast<uint8_t *>(data), len);
+            return oboe::DataCallbackResult::Continue;
+        }
+    };
+
+    std::shared_ptr<oboe::AudioStream> _oboeAudioStream;
 
 public:
-    virtual ~tTVPAudioRendererOboe() {
-        if(_oboeAudioStream)
-            delete _oboeAudioStream;
+    ~tTVPAudioRendererOboe() override {
+        if(!_oboeAudioStream) return;
+        // AAudio retains the Oboe stream as callback data. Quiesce the
+        // callback while both the stream and the mixer are still alive.
+        _oboeAudioStream->stop();
+        _oboeAudioStream->close();
     }
 
     bool Init() override {
         InitMixer();
-        // Create a builder
         oboe::AudioStreamBuilder builder;
-        // builder.setFormat(oboe::AudioFormat::I16);
         builder.setChannelCount(2);
-        // builder.setSampleRate(oboe::kUnspecified);
-        builder.setCallback(this);
-        // 	builder.setPerformanceMode(PerformanceMode::None);
-        // 	builder.setSharingMode(SharingMode::Shared);
-        oboe::Result result = builder.openStream(&_oboeAudioStream);
-        // 		if (result != oboe::Result::OK) {
-        // 			// try down sample rate
-        // 			_spec.freq = 44100;
-        // 			builder.setSampleRate(_spec.freq);
-        // 			result = builder.openStream(&_oboeAudioStream);
-        // 		}
-        if(result == oboe::Result::OK) {
-            _spec.freq = _oboeAudioStream->getSampleRate();
-            switch(_oboeAudioStream->getFormat()) {
-                case oboe::AudioFormat::I16:
-                    _spec.format = AUDIO_S16LSB;
-                    break;
-                case oboe::AudioFormat::Float:
-                    _spec.format = AUDIO_F32LSB;
-                    break;
-                default:
-                    break;
-            }
-            _frame_size = SDL_AUDIO_BITSIZE(_spec.format) / 8 * _spec.channels;
-            _oboeAudioStream->requestStart();
-            SDL_Log("Audio Device: Oboe @%dHz", _spec.freq);
-            SetupMixer();
-            return true;
+        builder.setDataCallback(std::make_shared<MixerCallback>(*this));
+        if(builder.openStream(_oboeAudioStream) != oboe::Result::OK) {
+            SDL_Log("Failed to open Oboe audio");
+            return false;
         }
-        SDL_Log("Fail to open Oboe audio");
-        // SetupSDL();
-        return false;
-    }
-
-    virtual oboe::DataCallbackResult onAudioReady(oboe::AudioStream *oboeStream,
-                                                  void *audioData,
-                                                  int32_t numFrames) override {
-        int len = _frame_size * numFrames;
-        memset(audioData, 0, _frame_size * numFrames);
-        // if (oboeStream == _oboeAudioStream)
-        FillBuffer((uint8_t *)audioData, len);
-        // 		else
-        // 			fillCaptureBuffer((uint8_t*)audioData, /*Mono*/2
-        // * numFrames);
-        return oboe::DataCallbackResult::Continue;
+        _spec.freq = _oboeAudioStream->getSampleRate();
+        switch(_oboeAudioStream->getFormat()) {
+            case oboe::AudioFormat::I16:
+                _spec.format = AUDIO_S16LSB;
+                break;
+            case oboe::AudioFormat::Float:
+                _spec.format = AUDIO_F32LSB;
+                break;
+            default:
+                return false;
+        }
+        _frame_size = SDL_AUDIO_BITSIZE(_spec.format) / 8 * _spec.channels;
+        SetupMixer();
+        if(_oboeAudioStream->requestStart() != oboe::Result::OK) {
+            SDL_Log("Failed to start Oboe audio");
+            return false;
+        }
+        SDL_Log("Audio Device: Oboe @%dHz", _spec.freq);
+        return true;
     }
 
     virtual int32_t GetUnprocessedSamples() {
