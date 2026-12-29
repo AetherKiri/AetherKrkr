@@ -2036,6 +2036,9 @@ int ZEXPORT unzSetOffset(unzFile file, uLong pos) {
     return unzSetOffset64(file, pos);
 }
 
+// Godot also defines ZipArchive. Keep the vtable and destructor local when
+// both runtimes are statically linked into the same iOS executable.
+namespace {
 class ZipArchive : public tTVPArchive {
     unzFile uf;
     typedef std::pair<ttstr, unz64_file_pos> FileEntry;
@@ -2056,6 +2059,7 @@ public:
 
     tTJSBinaryStream *_st = nullptr;
 };
+} // namespace
 
 static uLong zip_readfile(voidpf, voidpf s, void *buf, uLong size) {
     return ((ZipArchive *)s)->_st->Read(buf, size);

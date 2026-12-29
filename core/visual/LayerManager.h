@@ -532,7 +532,8 @@ public:
     tTJSNI_BaseLayer *GetCurrentModalLayer() const;
 
 private:
-    bool SearchAttentionPoint(tTJSNI_BaseLayer *target, tjs_int &x, tjs_int &y);
+    bool SoftKeyboardDismissed = false;
+    static tTJSNI_BaseLayer *FindAttentionLayer(tTJSNI_BaseLayer *target);
     void SetAttentionPointOf(tTJSNI_BaseLayer *layer);
     void DisableAttentionPoint();
 

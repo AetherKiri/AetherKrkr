@@ -26,6 +26,7 @@ add_executable(motionplayer-dll
     main.cpp
     runtime-shutdown.cpp
     motionplayer-dll.cpp
+    movie-playback.cpp
     psb-media.cpp
     registry.cpp
     kbad-data-pack.cpp
@@ -41,6 +42,7 @@ add_executable(motionplayer-dll
     kag-load-contract.cpp
     kirikiroid-patch.cpp
     decode-arena.cpp
+    tlg-slide.cpp
     render-simd.cpp
     script-compatibility.cpp
     project-storage.cpp

@@ -11946,7 +11946,7 @@ TVP_GL_FUNC_DECL(tjs_int, TVPTLG5DecompressSlide_c,
         if(((flags >>= 1) & 0x100) == 0) {
             flags = *in++ | 0xff00;
             if(flags == 0xff00 && r < (4096 - 8) &&
-               in < (inlim - 8)) { // copy 8byte
+               inlim - in > 8) { // copy 8byte
                 memcpy(out, in, 8);
                 memcpy(&text[r], in, 8);
                 r += 8;
@@ -11957,13 +11957,18 @@ TVP_GL_FUNC_DECL(tjs_int, TVPTLG5DecompressSlide_c,
             }
         }
         if(flags & 1) {
-            tjs_uint16 in16 = *(tjs_uint16 *)in;
+            const tjs_uint16 in16 = in[0] | (in[1] << 8);
             tjs_uint mpos = in16 & 0xFFF;
             tjs_uint mlen = (in16 >> 12) + 3;
             in += 2;
             if(mlen == 18)
                 mlen += *in++;
-            if((mpos + mlen) < 4096 && (r + mlen) < 4096) {
+            // A back-reference can repeat a shorter sequence. In that case
+            // each new byte becomes a source for the rest of this match.
+            // A bulk copy would read stale bytes from the sliding window.
+            const tjs_uint write = static_cast<tjs_uint>(r);
+            const bool repeats = mpos < write && write - mpos < mlen;
+            if(!repeats && mpos + mlen < 4096 && write + mlen < 4096) {
                 memcpy(out, &text[mpos], mlen);
                 memmove(&text[r], &text[mpos], mlen);
                 out += mlen;

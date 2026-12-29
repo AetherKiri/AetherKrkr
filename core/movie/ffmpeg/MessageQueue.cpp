@@ -138,6 +138,8 @@ MsgQueueReturnCode CDVDMessageQueue::Get(CDVDMsg **pMsg,
         return MSGQ_NOT_INITIALIZED;
     }
 
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(iTimeoutInMilliSeconds);
     while(!m_bAbortRequest) {
         std::list<DVDMessageListItem> &msgs =
             (priority > 0 || !m_prioMessages.empty()) ? m_prioMessages
@@ -168,21 +170,10 @@ MsgQueueReturnCode CDVDMessageQueue::Get(CDVDMsg **pMsg,
         } else if(!iTimeoutInMilliSeconds) {
             ret = MSGQ_TIMEOUT;
             break;
-        } else {
-            //			m_hEvent.Reset();
-            m_section.unlock();
-
-            // wait for a new message
-            std::unique_lock<std::mutex> eventLock(m_mtxEvent);
-            if(m_hEvent.wait_for(
-                   eventLock,
-                   std::chrono::milliseconds(iTimeoutInMilliSeconds)) ==
-               std::cv_status::timeout) {
-                m_section.lock();
-                return MSGQ_TIMEOUT;
-            }
-
-            m_section.lock();
+        } else if(m_hEvent.wait_until(lock, deadline) == std::cv_status::timeout) {
+            // Recheck under the queue lock in case a message arrived at the
+            // deadline. Using the same lock as Put also prevents lost wakeups.
+            iTimeoutInMilliSeconds = 0;
         }
     }
 

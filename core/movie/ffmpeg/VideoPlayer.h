@@ -84,6 +84,7 @@ enum class KRMovieEvent {
     Aborted,
     Stopped,
     Ended,
+    Looped,
     Update,
 };
 
@@ -382,7 +383,7 @@ public:
     void FlushBuffers(bool queued, double pts = DVD_NOPTS_VALUE,
                       bool accurate = true, bool sync = true);
 
-    void HandleMessages();
+    void HandleMessages(unsigned int waitMs = 0);
 
     void HandlePlaySpeed();
 
@@ -458,7 +459,7 @@ private:
     std::string m_strFileName;
 
     bool m_players_created = false;
-    bool m_bAbortRequest = false;
+    std::atomic_bool m_bAbortRequest{false};
 
     ECacheState m_caching;
     Timer m_cachingTimer;
@@ -467,6 +468,12 @@ private:
 
     CCurrentStream m_CurrentAudio;
     CCurrentStream m_CurrentVideo;
+
+    uint64_t m_videoDrainSerial = 0;
+    bool m_videoDrainPending = false;
+    double m_lastVideoPts = 0;
+    double m_videoEndPts = 0;
+    double m_loopStart = -1;
 
     CSelectionStreams m_SelectionStreams;
 
@@ -514,7 +521,6 @@ private:
     CBaseRenderer *m_pRenderer;
     std::function<void(KRMovieEvent, void *)> m_callback;
 
-    int m_iLoopSegmentBegin = -1;
-    unsigned int m_iLoopSegmentEnd = -1;
+    std::atomic_bool m_loopWholeFile{false};
 };
 NS_KRMOVIE_END

@@ -9425,6 +9425,39 @@ void tTJSNI_BaseLayer::FillRect(const tTVPRect &rect, tjs_uint32 color) {
 }
 
 //---------------------------------------------------------------------------
+bool tTJSNI_BaseLayer::NeedsLightEditInk() const {
+    // Some KAG patches override the edit ink to black but keep the original
+    // dark artwork behind a transparent field. Only compensate when we can
+    // verify that backdrop. Never change the script's style or selection.
+    if(!UseAttention || DrawFace != dfAlpha || !MainImage || !Parent ||
+       !Parent->MainImage || Parent->Opacity != 255 || !GetWidth() || !GetHeight())
+        return false;
+
+    const auto *back = Parent->MainImage;
+    const tjs_int y = GetHeight() / 2;
+    const tjs_int by = GetTop() + y - Parent->ImageTop;
+    if(by < 0 || by >= static_cast<tjs_int>(back->GetHeight()))
+        return false;
+
+    bool transparent = false;
+    for(int i = 1; i <= 3; ++i) {
+        const tjs_int x = GetWidth() * i / 4;
+        const tjs_int bx = GetLeft() + x - Parent->ImageLeft;
+        if(bx < 0 || bx >= static_cast<tjs_int>(back->GetWidth()))
+            return false;
+        const auto pixel = back->GetPoint(bx, by);
+        if((pixel >> 24) != 255 || (pixel & 0xff) >= 64 ||
+           ((pixel >> 8) & 0xff) >= 64 || ((pixel >> 16) & 0xff) >= 64)
+            return false;
+        const auto ix = x - ImageLeft, iy = y - ImageTop;
+        if(ix >= 0 && iy >= 0 && ix < static_cast<tjs_int>(MainImage->GetWidth()) &&
+           iy < static_cast<tjs_int>(MainImage->GetHeight()) &&
+           !(MainImage->GetPoint(ix, iy) >> 24))
+            transparent = true;
+    }
+    return transparent;
+}
+//---------------------------------------------------------------------------
 void tTJSNI_BaseLayer::ColorRect(const tTVPRect &rect, tjs_uint32 color,
                                  tjs_int opa) {
     // color given rectangle with given "color"
@@ -9439,6 +9472,10 @@ void tTJSNI_BaseLayer::ColorRect(const tTVPRect &rect, tjs_uint32 color,
                 TVPThrowExceptionMessage(TVPNotDrawableLayerType);
             if(opa > 0) {
                 color = TVPToActualColor(color);
+                // KAG draws the blinking caret on a narrow child layer.
+                if(!color && Parent && Parent->UseAttention && GetWidth() <= 4 &&
+                   GetHeight() > GetWidth() && Parent->NeedsLightEditInk())
+                    color = 0xffffff;
                 ImageModified =
                     MainImage->FillColorOnAlpha(destrect, color, opa) ||
                     ImageModified;
@@ -9585,6 +9622,9 @@ void tTJSNI_BaseLayer::DrawText(tjs_int x, tjs_int y, const ttstr &text,
     tTVPComplexRect r;
 
     color = TVPToActualColor(color);
+
+    if(!color && !shadowlevel && NeedsLightEditInk())
+        color = 0xffffff;
 
     MainImage->DrawText(ClipRect, x, y, text, TVP_REVRGB(color), met, opa,
                         HoldAlpha, aa, shadowlevel, TVP_REVRGB(shadowcolor),

@@ -2,6 +2,7 @@
 
 #include "KRMovieDef.h"
 #include "Ref.h"
+#include <cstdint>
 
 NS_KRMOVIE_BEGIN
 class CDVDMsg : public IRef<CDVDMsg> {
@@ -124,6 +125,18 @@ typedef CDVDMsgType<bool> CDVDMsgBool;
 typedef CDVDMsgType<int> CDVDMsgInt;
 typedef CDVDMsgType<double> CDVDMsgDouble;
 
+// A FIFO marker sent back to the player after the codec has emitted its
+// delayed pictures. A close-only drain needs no reply.
+class CDVDMsgVideoDrain : public CDVDMsg {
+public:
+    explicit CDVDMsgVideoDrain(uint64_t serial = 0) :
+        CDVDMsg(VIDEO_DRAIN), serial(serial) {}
+
+    const uint64_t serial;
+    double lastPts = 0;
+    double duration = 0;
+};
+
 class CDVDMsgPlayerSetAudioStream : public CDVDMsg {
 public:
     CDVDMsgPlayerSetAudioStream(int streamId) :
@@ -161,6 +174,7 @@ public:
         bool sync = true;
         bool restore = true;
         bool trickplay = false;
+        double loopStart = -1;
     };
 
     CDVDMsgPlayerSeek(CDVDMsgPlayerSeek::CMode mode) :
@@ -181,6 +195,8 @@ public:
     bool GetTrickPlay() { return m_mode.trickplay; }
 
     bool GetSync() { return m_mode.sync; }
+
+    double GetLoopStart() const { return m_mode.loopStart; }
 
 private:
     CMode m_mode;

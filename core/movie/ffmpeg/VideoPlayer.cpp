@@ -299,8 +299,8 @@ void BasePlayer::GetVideoSize(long *width, long *height) {
 }
 
 void BasePlayer::SetLoopSegement(int beginFrame, unsigned int endFrame) {
-    m_iLoopSegmentBegin = beginFrame;
-    m_iLoopSegmentEnd = endFrame;
+    m_loopWholeFile =
+        beginFrame == 0 && endFrame == static_cast<unsigned int>(-1);
 }
 
 void BasePlayer::OnDeactive() {
@@ -345,6 +345,9 @@ bool BasePlayer::OpenFromStream(IStream *stream, const tjs_char *streamname,
                      m_strFileName, static_cast<const void *>(this), size);
 
     m_bAbortRequest = false;
+    m_videoDrainPending = false;
+    m_videoEndPts = 0;
+    m_loopStart = -1;
     SetPlaySpeed(DVD_PLAYSPEED_NORMAL);
 
     m_State.Clear();
@@ -437,6 +440,7 @@ bool BasePlayer::CloseInputStream() {
     // wait for the main thread to finish up
     // since this main thread cleans up all other resources and
     // threads we are done after the StopThread call
+    m_messenger.Abort();
     StopThread();
 
     m_HasVideo = false;
@@ -616,6 +620,7 @@ void BasePlayer::Process() {
     auto eofLastProgressAt = std::chrono::steady_clock::time_point{};
     int eofAudioDataSize = -1;
     int eofVideoDataSize = -1;
+    int eofPictures = -1;
 
     while(!m_bAbortRequest) {
         // handle messages send to this thread, like seek or demuxer
@@ -684,16 +689,18 @@ void BasePlayer::Process() {
 
         if(!pPacket) {
             // when paused, demuxer could be be returning empty
-            if(m_playSpeed == DVD_PLAYSPEED_PAUSE)
+            if(m_playSpeed == DVD_PLAYSPEED_PAUSE) {
+                eofLastProgressAt = {};
+                HandleMessages(100);
                 continue;
+            }
 
             // Do not rewind as soon as the demuxer reaches EOF. Demuxing runs
             // ahead of presentation, so seeking here leaves decoded frames in
             // the queues and keeps the playback clock at the end of the first
             // pass. Frames from the next pass then have timestamps near zero
             // and are discarded as late. Drain the queues and emit Ended
-            // below; the VideoOverlay/layerExMovie loop handlers perform the
-            // synchronized rewind and resume after the final frame is shown.
+            // only after the final picture has reached the renderer.
 
 #ifdef _WIN32
 #undef SendMessage
@@ -702,9 +709,12 @@ void BasePlayer::Process() {
             if(m_CurrentAudio.inited)
                 m_VideoPlayerAudio->SendMessage(
                     new CDVDMsg(CDVDMsg::GENERAL_EOF));
-            if(m_CurrentVideo.inited)
+            if(m_CurrentVideo.inited) {
+                m_videoDrainPending = true;
+                m_videoEndPts = 0;
                 m_VideoPlayerVideo->SendMessage(
-                    new CDVDMsg(CDVDMsg::GENERAL_EOF));
+                    new CDVDMsgVideoDrain(++m_videoDrainSerial));
+            }
             // 			if (m_CurrentSubtitle.inited)
             // 				m_VideoPlayerSubtitle->SendMessage(new
             // CDVDMsg(CDVDMsg::GENERAL_EOF)); 			if
@@ -738,24 +748,46 @@ void BasePlayer::Process() {
                     m_VideoPlayerVideo->IsWorkerRunning() ? 1 : 0,
                     m_callback ? 1 : 0);
 
-            if(audioDataSize > 0 || videoDataSize > 0) {
+            // Empty packet queues can still leave B-frames in the decoder
+            // and several pictures waiting for the game's next update.
+            const int pictures = m_pRenderer->GetPendingPictures();
+            const double clock = m_videoEndPts > 0 ? m_clock.GetClock() : 0;
+            const double remaining = m_playSpeed > 0 ? m_videoEndPts - clock : 0;
+            // Once the last picture is on screen, a silent whole-file loop
+            // can prepare the next pass without a round trip to the game.
+            // Preserve the last picture's duration even on slow-frame clips.
+            if(m_loopWholeFile && m_CurrentAudio.id < 0 && m_videoEndPts > 0 &&
+               m_playSpeed == DVD_PLAYSPEED_NORMAL && !m_videoDrainPending &&
+               videoDataSize == 0 && pictures == 0 && clock >= m_lastVideoPts &&
+               CanSeek()) {
+                CDVDMsgPlayerSeek::CMode mode;
+                mode.backward = true;
+                mode.loopStart =
+                    m_clock.GetAbsoluteClock() + std::max(0.0, remaining);
+                // A user seek already in the queue must supersede this one.
+                m_messenger.Put(new CDVDMsgPlayerSeek(mode), 0, false);
+                continue;
+            }
+            if(audioDataSize > 0 || videoDataSize > 0 || m_videoDrainPending ||
+               pictures > 0 || remaining > 0) {
                 const auto now = std::chrono::steady_clock::now();
                 const bool madeProgress =
                     eofLastProgressAt ==
                         std::chrono::steady_clock::time_point{} ||
                     audioDataSize != eofAudioDataSize ||
-                    videoDataSize != eofVideoDataSize;
+                    videoDataSize != eofVideoDataSize || pictures != eofPictures;
                 if(madeProgress) {
                     eofLastProgressAt = now;
                     eofAudioDataSize = audioDataSize;
                     eofVideoDataSize = videoDataSize;
+                    eofPictures = pictures;
                 }
 
                 const bool audioWorkerStopped =
                     audioDataSize > 0 &&
                     !m_VideoPlayerAudio->IsWorkerRunning();
                 const bool videoWorkerStopped =
-                    videoDataSize > 0 &&
+                    (videoDataSize > 0 || m_videoDrainPending) &&
                     !m_VideoPlayerVideo->IsWorkerRunning();
                 const bool drainStalled =
                     !madeProgress &&
@@ -776,14 +808,13 @@ void BasePlayer::Process() {
                         m_VideoPlayerAudio->FlushMessages();
                     if(videoDataSize > 0)
                         m_VideoPlayerVideo->FlushMessages();
-                    audioDataSize =
-                        m_VideoPlayerAudio->GetPendingDataSize();
-                    videoDataSize =
-                        m_VideoPlayerVideo->GetPendingDataSize();
-                }
-
-                if(audioDataSize > 0 || videoDataSize > 0) {
-                    Sleep(100);
+                    m_videoDrainPending = false;
+                    m_videoEndPts = 0;
+                } else {
+                    // A short movie can reach demux EOF before PLAYER_STARTED.
+                    // Wake on sync, seek or drain acknowledgement immediately.
+                    HandleMessages(
+                        m_videoDrainPending || audioDataSize > 0 ? 100 : 8);
                     continue;
                 }
             }
@@ -798,9 +829,8 @@ void BasePlayer::Process() {
             }
 #endif
 
-            // TODO process loop info
             SetSpeed(0);
-            SeekTime(0); // rewind
+            SeekTime(0);
             if(VideoTraceEnabled())
                 spdlog::info(
                     "MoviePlayer eof drained; emitting ended file={} player={} callback={}",
@@ -814,6 +844,7 @@ void BasePlayer::Process() {
         eofLastProgressAt = std::chrono::steady_clock::time_point{};
         eofAudioDataSize = -1;
         eofVideoDataSize = -1;
+        eofPictures = -1;
 
         // it's a valid data packet, reset error counter
         m_errorCount = 0;
@@ -1238,6 +1269,9 @@ void BasePlayer::SetPlaySpeed(int speed) {
 
 void BasePlayer::FlushBuffers(bool queued, double pts, bool accurate,
                               bool sync) {
+    m_videoDrainPending = false;
+    m_videoEndPts = 0;
+    m_loopStart = -1;
     //	CLog::Log(LOGDEBUG, "CVideoPlayer::FlushBuffers - flushing
     // buffers");
 
@@ -1355,10 +1389,11 @@ void BasePlayer::FlushBuffers(bool queued, double pts, bool accurate,
 #endif
 }
 
-void BasePlayer::HandleMessages() {
+void BasePlayer::HandleMessages(unsigned int waitMs) {
     CDVDMsg *pMsg;
 
-    while(m_messenger.Get(&pMsg, 0) == MSGQ_OK) {
+    while(m_messenger.Get(&pMsg, waitMs) == MSGQ_OK) {
+        waitMs = 0;
 
         if(pMsg->IsType(CDVDMsg::PLAYER_SEEK) &&
            m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK) == 0 &&
@@ -1432,6 +1467,12 @@ void BasePlayer::HandleMessages() {
 
                 FlushBuffers(!msg.GetFlush(), start, msg.GetAccurate(),
                              msg.GetSync());
+                if(msg.GetLoopStart() >= 0) {
+                    m_loopStart = msg.GetLoopStart();
+                    m_clock.Discontinuity(start, m_loopStart);
+                    if(m_callback)
+                        m_callback(KRMovieEvent::Looped, nullptr);
+                }
             } else if(m_pDemuxer) {
                 //				CLog::Log(LOGDEBUG, "VideoPlayer:
                 // seek failed or hit end of stream");
@@ -1781,6 +1822,13 @@ void BasePlayer::HandleMessages() {
                 } else if (pMsg->IsType(CDVDMsg::GENERAL_GUI_ACTION))
                     OnAction(((CDVDMsgType<CAction>*)pMsg)->m_value);
 #endif
+        } else if(pMsg->IsType(CDVDMsg::VIDEO_DRAIN)) {
+            const auto &drain = *static_cast<CDVDMsgVideoDrain *>(pMsg);
+            if(m_videoDrainPending && drain.serial == m_videoDrainSerial) {
+                m_videoDrainPending = false;
+                m_lastVideoPts = drain.lastPts;
+                m_videoEndPts = drain.lastPts + drain.duration;
+            }
         } else if(pMsg->IsType(CDVDMsg::PLAYER_STARTED)) {
             SStartMsg &msg = ((CDVDMsgType<SStartMsg> *)pMsg)->m_value;
             if(msg.player == VideoPlayer_AUDIO) {
@@ -2209,7 +2257,9 @@ void BasePlayer::HandlePlaySpeed() {
                 }
             } else if(m_CurrentVideo.starttime != DVD_NOPTS_VALUE &&
                       m_CurrentVideo.packets > 0) {
-                clock = m_CurrentVideo.starttime - m_CurrentVideo.cachetotal;
+                // The first picture is already queued. A silent video has
+                // no audio device to pre-roll on each rewind.
+                clock = m_CurrentVideo.starttime;
             }
 #ifdef HAS_OMXPLAYER
             if(m_omxplayer_mode) {
@@ -2223,6 +2273,10 @@ void BasePlayer::HandlePlaySpeed() {
                         : (m_CurrentAudio.id >= 0));
             }
 #endif
+            if(m_loopStart >= 0) {
+                clock -= std::max(0.0, m_loopStart - m_clock.GetAbsoluteClock());
+                m_loopStart = -1;
+            }
             m_clock.Discontinuity(clock);
             m_CurrentAudio.syncState = IDVDStreamPlayer::SYNC_INSYNC;
             m_CurrentAudio.avsync = CCurrentStream::AV_SYNC_NONE;
