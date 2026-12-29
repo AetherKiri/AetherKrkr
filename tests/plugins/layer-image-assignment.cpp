@@ -130,3 +130,37 @@ TEST_CASE("an empty motion capture cannot authorize an image hand-off",
     CHECK(runtime.value(TJS_W("target.getMainPixel(0, 0)")) == 0x123456);
     CHECK(runtime.value(TJS_W("source.getMainPixel(0, 0)")) == 0x123456);
 }
+
+TEST_CASE("a transparent edit keeps its caret legible on dark artwork",
+          "[layer][edit][contrast]") {
+    ImageRuntime runtime;
+    runtime.run(TJS_W(
+        "primary.setSize(128,64); primary.setImageSize(128,64);"
+        "primary.fillRect(0,0,128,64,0xffffffff);"
+        "primary.fillRect(32,16,64,32,0xff1e1c29);"
+        "target.setPos(32,16); target.type = 2; target.useAttention = true;"
+        "target.fillRect(0,0,64,32,0);"
+        "var caret = new Layer(window,target); caret.type = 2;"
+        "caret.setSize(2,18); caret.setImageSize(2,18);"));
+    tjs_int expected = 0;
+    SECTION("black ink over dark parent artwork") {
+        expected = 0xffffff;
+    }
+    SECTION("opaque edit background") {
+        runtime.run(TJS_W("target.fillRect(0,0,64,32,0xffffffff);"));
+    }
+    SECTION("light parent artwork") {
+        runtime.run(TJS_W("primary.fillRect(32,16,64,32,0xffffffff);"));
+    }
+    SECTION("non-edit layers") {
+        runtime.run(TJS_W("target.useAttention = false;"));
+    }
+    SECTION("custom caret color") {
+        expected = 0x3399ff;
+    }
+    runtime.run(expected == 0x3399ff
+                    ? TJS_W("caret.colorRect(0,0,2,18,0x3399ff);")
+                    : TJS_W("caret.colorRect(0,0,2,18,0);"));
+    CHECK(runtime.value(TJS_W("caret.getMainPixel(1,1)")) == expected);
+    runtime.run(TJS_W("invalidate caret;"));
+}

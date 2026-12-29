@@ -824,6 +824,7 @@ public:
     const tTVPRect &GetClip() const { return ClipRect; }
 
 private:
+    bool NeedsLightEditInk() const;
     bool ClipDestPointAndSrcRect(tjs_int &dx, tjs_int &dy, tTVPRect &srcrectout,
                                  const tTVPRect &srcrect) const;
 

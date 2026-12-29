@@ -14,6 +14,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #ifdef __ANDROID__
 #include <android/log.h>
 #endif
@@ -1582,6 +1585,20 @@ void tTVPLayerManager::PrimaryMouseDown(tjs_int x, tjs_int y,
         CaptureOwner ? CaptureOwner : GetClickableLayerAt(x, y);
     TVPTraceLayerHit("down", x, y, l);
     TVPTraceLayersAt(this, "down-stack", x, y);
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+    // A non-focusable backdrop can leave the edit focused indefinitely.
+    // Only withdraw the host keyboard request. Keep script focus, selection
+    // and the original mouse event, even for a click on a submit button.
+    if(mb == mbLeft && FocusedLayer) {
+        if(auto *edit = FindAttentionLayer(FocusedLayer)) {
+            const bool outside = !l || !l->IsAncestorOrSelf(edit);
+            if(SoftKeyboardDismissed != outside) {
+                SoftKeyboardDismissed = outside;
+                SetAttentionPointOf(FocusedLayer);
+            }
+        }
+    }
+#endif
     SuppressCurrentTitleMenuPointerGesture = false;
     if(mb == mbLeft && l) {
         LeftPointerDownOwner = tTJSVariant(l->GetOwnerNoAddRef());
@@ -2055,6 +2072,7 @@ bool tTVPLayerManager::SetFocusTo(tTJSNI_BaseLayer *layer, bool direction) {
 
     tTJSNI_BaseLayer *org = FocusedLayer;
     FocusedLayer = layer;
+    SoftKeyboardDismissed = false;
 
     try {
         if(org && !org->Shutdown)
@@ -2208,28 +2226,25 @@ tTJSNI_BaseLayer *tTVPLayerManager::GetCurrentModalLayer() const {
     return *(ModalLayerVector.begin() + size - 1);
 }
 //---------------------------------------------------------------------------
-bool tTVPLayerManager::SearchAttentionPoint(tTJSNI_BaseLayer *target,
-                                            tjs_int &x, tjs_int &y) {
-    // search specified layer 's attention point
-    while(target) {
-        if(target->UseAttention) {
-            x = target->AttentionLeft, y = target->AttentionTop;
-            target->ToPrimaryCoordinates(x, y);
-            return true;
-        }
+tTJSNI_BaseLayer *tTVPLayerManager::FindAttentionLayer(tTJSNI_BaseLayer *target) {
+    while(target && !target->UseAttention)
         target = target->Parent;
-    }
-    return false;
+    return target;
 }
 //---------------------------------------------------------------------------
 void tTVPLayerManager::SetAttentionPointOf(tTJSNI_BaseLayer *layer) {
     if(!LayerTreeOwner)
         return;
-    tjs_int x, y;
-    if(SearchAttentionPoint(layer, x, y))
+    auto *edit = FindAttentionLayer(layer);
+    if(!edit)
+        SoftKeyboardDismissed = false;
+    if(edit && !SoftKeyboardDismissed) {
+        tjs_int x = edit->AttentionLeft, y = edit->AttentionTop;
+        edit->ToPrimaryCoordinates(x, y);
         LayerTreeOwner->SetAttentionPoint(this, layer, x, y);
-    else
+    } else {
         LayerTreeOwner->DisableAttentionPoint(this);
+    }
 }
 //---------------------------------------------------------------------------
 void tTVPLayerManager::DisableAttentionPoint() {
