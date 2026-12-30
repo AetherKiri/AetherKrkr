@@ -40,6 +40,7 @@
 #include "LayerBitmapIntf.h"
 #include "HostWindow.h"
 #include "LayerTreeOwner.h"
+#include "WindowIntf.h"
 #include "GraphicsLoaderIntf.h"
 #include "Application.h"
 #include "StorageIntf.h"
@@ -13424,11 +13425,31 @@ void tTJSNI_BaseLayer::CompleteForWindow(tTVPDrawable *drawable) {
                         std::getenv("AETHERKIRI_FORCE_FULL_FRAME_REDRAW");
                     const bool force_full =
                         force_full_env && *force_full_env && *force_full_env != '0';
-                    InternalComplete2_GPU(
-                        (force_full || TVPConsumeFullGpuCompletionRequest())
-                            ? Rect
-                            : dirty,
-                        drawable, false);
+                    const bool motionFrame = TVPConsumeFullGpuCompletionRequest();
+                    TVPLayerInternal::SparseGpuUpdates sparse;
+                    bool split = !force_full && !motionFrame &&
+                        DisplayType == ltOpaque && Opacity == 255 &&
+                        drawable == Manager && Manager->GetPrimaryLayer() == this &&
+                        sparse.Collect(updateRegion) &&
+                        dynamic_cast<tTJSNI_BaseWindow *>(
+                            Manager->GetLayerTreeOwner());
+                    if(split) {
+                        // Transition handlers can observe the number of
+                        // completions. Keep their original single draw.
+                        for(auto *layer : Manager->GetAllNodes()) {
+                            if(layer->InTransition || layer->TransDest) {
+                                split = false;
+                                break;
+                            }
+                        }
+                    }
+                    if(split) {
+                        for(size_t i = 0; i < sparse.count; ++i)
+                            InternalComplete2_GPU(sparse.rects[i], drawable, false);
+                    } else {
+                        InternalComplete2_GPU(force_full || motionFrame ? Rect : dirty,
+                                              drawable, false);
+                    }
                     updateRegion.Clear();
                 }
             } else {

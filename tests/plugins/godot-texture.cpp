@@ -2,6 +2,8 @@
 #include <catch2/catch_approx.hpp>
 
 #include "godot/GodotGpuBridge.h"
+#include "GlyphAtlas.h"
+#include "LayerCompletionCoordinates.h"
 #include "godot/GodotRenderManager.h"
 #include "LayerBitmapIntf.h"
 #include "LayerIntf.h"
@@ -1335,4 +1337,56 @@ TEST_CASE("Godot render manager routes affine alpha blends to GPU triangles") {
         CHECK(g_triangle_draw_call.blend_mode ==
               (TVP_GODOT_GPU_TRIANGLE_TVP_BLEND | expected_mode));
     }
+}
+
+TEST_CASE("Godot glyph atlas reuses colored pixels and isolates adjacent slots") {
+    TestGpuBridge bridge;
+    GodotRenderManager manager;
+    TVPLayerInternal::GlyphAtlas atlas;
+    std::array<uint32_t, 6> pixels = {1, 2, 99, 3, 4, 99};
+    tTVPRect first, second, third;
+    auto *page = static_cast<GodotTexture2D *>(
+        atlas.Resolve(&manager, pixels.data(), 12, 2, 2, first));
+    REQUIRE(page);
+    REQUIRE(page->EnsureGpuHandle());
+    pixels[2] = 77; // row padding
+    auto uploads = g_update_rgba_calls;
+    REQUIRE(atlas.Resolve(&manager, pixels.data(), 12, 2, 2, second) == page);
+    CHECK(first == second);
+    REQUIRE(page->EnsureGpuHandle());
+    CHECK(g_update_rgba_calls == uploads);
+    pixels[0] = 5;
+    REQUIRE(atlas.Resolve(&manager, pixels.data(), 12, 2, 2, third) == page);
+    CHECK(third.left == first.right);
+    CHECK(page->GetPoint(first.left, first.top) == 1);
+    CHECK(page->GetPoint(third.left, third.top) == 5);
+    REQUIRE(page->EnsureGpuHandle());
+    CHECK(g_update_rgba_calls > uploads);
+    CHECK_FALSE(atlas.Resolve(&manager, pixels.data(), 12, 65, 1, third));
+    for(unsigned i = 0; i < 300; ++i) {
+        pixels[0] = i + 6;
+        REQUIRE(atlas.Resolve(&manager, pixels.data(), 12, 2, 2, third) == page);
+        CHECK(page->GetPoint(third.left, third.top) == i + 6);
+    }
+    atlas.Clear();
+}
+
+TEST_CASE("GPU window updates split sparse regions but bound the number of draws") {
+    TVPLayerInternal::SparseGpuUpdates updates;
+    tTVPComplexRect region;
+    region.Or(tTVPRect(10, 20, 30, 40));
+    CHECK_FALSE(updates.Collect(region));
+    region.Or(tTVPRect(1200, 600, 1250, 680));
+    REQUIRE(updates.Collect(region));
+    REQUIRE(updates.count == 2);
+    CHECK(updates.rects[0] == tTVPRect(10, 20, 30, 40));
+    CHECK(updates.rects[1] == tTVPRect(1200, 600, 1250, 680));
+    region.Clear();
+    region.Or(tTVPRect(0, 0, 512, 256));
+    region.Or(tTVPRect(0, 260, 512, 512));
+    CHECK_FALSE(updates.Collect(region));
+    region.Clear();
+    for(int i = 0; i < 9; ++i)
+        region.Or(tTVPRect(i * 100, i * 100, i * 100 + 5, i * 100 + 5));
+    CHECK_FALSE(updates.Collect(region));
 }

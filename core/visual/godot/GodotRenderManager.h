@@ -240,6 +240,7 @@ private:
 class GodotRenderManager final : public iTVPRenderManager {
 public:
     GodotRenderManager() = default;
+    bool CanCacheGlyphs() const;
 
     iTVPTexture2D *CreateTexture2D(const void *pixel, int pitch, unsigned int w,
                                    unsigned int h, TVPTextureFormat::e format,
