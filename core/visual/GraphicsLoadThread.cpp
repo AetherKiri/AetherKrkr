@@ -111,7 +111,12 @@ void tTVPAsyncImageLoader::ExitRequest() {
     Terminate();
     PushCommandQueueEvent.Set();
 }
+static thread_local bool TVPImageLoaderThread = false;
+
+bool TVPIsImageLoaderThread() { return TVPImageLoaderThread; }
+
 void tTVPAsyncImageLoader::Execute() {
+    TVPImageLoaderThread = true;
     // プライオリティは最低にする
     SetPriority(ttpIdle);
     LoadingThread();

@@ -692,6 +692,10 @@ bool GodotRenderMethod::IsBlendTarget() {
     return delegate_ == nullptr || delegate_->IsBlendTarget();
 }
 
+bool GodotRenderManager::CanCacheGlyphs() const {
+    return TVPGodotGpuBridgeGet() && IsGpuRectFastPathEnabled("AlphaBlend_d");
+}
+
 iTVPRenderManager *GodotRenderManager::SoftwareDelegate() {
     if (software_delegate_ == nullptr) {
         software_delegate_ = TVPGetSoftwareRenderManager();

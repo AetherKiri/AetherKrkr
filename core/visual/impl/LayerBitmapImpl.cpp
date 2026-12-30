@@ -46,11 +46,14 @@ void TVPInitWindowOptions();
 // #include "GDIFontRasterizer.h"
 #include "BitmapBitsAlloc.h"
 #include "RenderManager.h"
+#include "GlyphAtlas.h"
+#include "godot/GodotRenderManager.h"
 
 //---------------------------------------------------------------------------
 // prototypes
 //---------------------------------------------------------------------------
 void TVPClearFontCache();
+static TVPLayerInternal::GlyphAtlas TextAtlas;
 //---------------------------------------------------------------------------
 
 //---------------------------------------------------------------------------
@@ -84,6 +87,7 @@ void TVPInializeFontRasterizers() {
     TVPFontRasterizersInit = true;
 }
 void TVPUninitializeFontRasterizers() {
+    TextAtlas.Clear();
     std::lock_guard<std::mutex> lock(TVPFontRasterizersMutex);
     for(tjs_int i = 0; i < FONT_RASTER_EOT; i++) {
         if(TVPFontRasterizers[i]) {
@@ -245,10 +249,15 @@ void TVPSetFontCacheForLowMem() {
     TVPFontCache.SetMaxCount(TVP_CH_MAX_CACHE_COUNT_LOW);
 }
 //---------------------------------------------------------------------------
-void TVPClearFontCache() { TVPFontCache.Clear(); }
+void TVPClearFontCache() {
+    TextAtlas.Clear();
+    TVPFontCache.Clear();
+}
 //---------------------------------------------------------------------------
 struct tTVPClearFontCacheCallback : public tTVPCompactEventCallbackIntf {
     void OnCompact(tjs_int level) override {
+        if(level >= TVP_COMPACT_LEVEL_MAX)
+            TextAtlas.Clear();
         // Font cache has built-in LRU eviction via tTJSHashCache.
         // Aggressive clearing causes repeated glyph rasterization
         // and heap fragmentation under memory pressure.
@@ -843,6 +852,35 @@ static tjs_int TVPTextScratchTextureMinSize() {
     return static_cast<tjs_int>(parsed);
 }
 
+static iTVPTexture2D *PrepareTextSource(iTVPRenderManager *manager,
+                                        const void *bits, int pitch, int width,
+                                        int height, tTVPRect &source) {
+    if(auto *godot = dynamic_cast<GodotRenderManager *>(manager);
+       godot && godot->CanCacheGlyphs()) {
+        if(auto *page = TextAtlas.Resolve(manager, bits, pitch, width, height,
+                                          source))
+            return page;
+    }
+    // Large runs and other renderers keep the existing scratch upload path.
+    source = tTVPRect(0, 0, width, height);
+    auto &scratch = _CharacterTextureRGBA;
+    if(scratch && (scratch->GetFormat() != TVPTextureFormat::RGBA ||
+                   scratch->GetInternalWidth() < width ||
+                   scratch->GetInternalHeight() < height)) {
+        scratch->Release();
+        scratch = nullptr;
+    }
+    if(!scratch) {
+        const int minimum = TVPTextScratchTextureMinSize();
+        scratch = manager->CreateTexture2D(
+            nullptr, 0, std::max(width, minimum), std::max(height, minimum),
+            TVPTextureFormat::RGBA, RENDER_CREATE_TEXTURE_FLAG_NO_COMPRESS);
+    }
+    if(scratch)
+        scratch->Update(bits, TVPTextureFormat::RGBA, pitch, source);
+    return scratch;
+}
+
 // Glyph batches are rewritten from (0,0) on every flush, and the backlog
 // repaint runs thousands of them per frame; hand out one shared scratch
 // bitmap (growing as needed) instead of allocating a multi-megabyte bitmap
@@ -890,6 +928,7 @@ bool tTVPNativeBaseBitmap::InternalBlendText(tTVPCharacterData *data,
         !IndividualConfigManager::GetInstance()->GetValue<bool>(
             "ogl_accurate_render", false);
 
+    tTVPRect source(0, 0, w, h);
     iTVPTexture2D *pTexSrc;
     if(fastGPURoute && dtdata->bltmode == bmAlphaOnAlpha && dtdata->opa > 0) {
         // The glyph coverage is straight alpha, as is the destination layer.
@@ -906,36 +945,14 @@ bool tTVPNativeBaseBitmap::InternalBlendText(tTVPCharacterData *data,
             dst += dpitch;
             src += spitch;
         }
-        if(_CharacterTextureRGBA) {
-            if(_CharacterTextureRGBA->GetFormat() != TVPTextureFormat::RGBA) {
-                _CharacterTextureRGBA->Release();
-                _CharacterTextureRGBA = nullptr;
-            }
-        }
-        const tjs_int texturew = std::max(w, TVPTextScratchTextureMinSize());
-        const tjs_int textureh = std::max(h, TVPTextScratchTextureMinSize());
-        if(!_CharacterTextureRGBA) {
-            _CharacterTextureRGBA = GetRenderManager()->CreateTexture2D(
-                nullptr, 0, texturew, textureh, TVPTextureFormat::RGBA,
-                RENDER_CREATE_TEXTURE_FLAG_NO_COMPRESS);
-        } else if(_CharacterTextureRGBA->GetInternalWidth() < w ||
-                  _CharacterTextureRGBA->GetInternalHeight() < h) {
-            _CharacterTextureRGBA->Release();
-            _CharacterTextureRGBA = GetRenderManager()->CreateTexture2D(
-                nullptr, 0, texturew, textureh, TVPTextureFormat::RGBA,
-                RENDER_CREATE_TEXTURE_FLAG_NO_COMPRESS);
-        }
-        if(_CharacterTextureRGBA) {
-            _CharacterTextureRGBA->Update(tmp->GetBits(),
-                                          TVPTextureFormat::RGBA, dpitch,
-                                          tTVPRect(0, 0, w, h));
-        }
-
+        pTexSrc = PrepareTextSource(GetRenderManager(), tmp->GetBits(),
+                                     dpitch, w, h, source);
         tmp->Release();
+        if(!pTexSrc)
+            return false;
 
         GEMTHOD_OPA_CLR(AlphaBlend_d);
         method->SetParameterOpa(opa_id, dtdata->opa);
-        pTexSrc = _CharacterTextureRGBA;
     } else {
         if(dtdata->bltmode == bmAlphaOnAlpha) {
             if(dtdata->opa > 0) {
@@ -994,7 +1011,7 @@ bool tTVPNativeBaseBitmap::InternalBlendText(tTVPCharacterData *data,
     }
 #endif
     tRenderTexRectArray::Element src_tex[] = { tRenderTexRectArray::Element(
-        pTexSrc, tTVPRect(0, 0, w, h)) };
+        pTexSrc, source) };
     TVPGetRenderManager()->OperateRect(
         method, GetTextureForRender(method->IsBlendTarget(), &drect), nullptr,
         drect, tRenderTexRectArray(src_tex));
@@ -1065,30 +1082,12 @@ bool tTVPNativeBaseBitmap::InternalBlendTextVerticalGradient(
         dst += dpitch;
     }
 
-    if(_CharacterTextureRGBA) {
-        if(_CharacterTextureRGBA->GetFormat() != TVPTextureFormat::RGBA) {
-            _CharacterTextureRGBA->Release();
-            _CharacterTextureRGBA = nullptr;
-        }
-    }
-    const tjs_int texturew = std::max(w, TVPTextScratchTextureMinSize());
-    const tjs_int textureh = std::max(h, TVPTextScratchTextureMinSize());
-    if(!_CharacterTextureRGBA) {
-        _CharacterTextureRGBA = GetRenderManager()->CreateTexture2D(
-            nullptr, 0, texturew, textureh, TVPTextureFormat::RGBA,
-            RENDER_CREATE_TEXTURE_FLAG_NO_COMPRESS);
-    } else if(_CharacterTextureRGBA->GetInternalWidth() < w ||
-              _CharacterTextureRGBA->GetInternalHeight() < h) {
-        _CharacterTextureRGBA->Release();
-        _CharacterTextureRGBA = GetRenderManager()->CreateTexture2D(
-            nullptr, 0, texturew, textureh, TVPTextureFormat::RGBA,
-            RENDER_CREATE_TEXTURE_FLAG_NO_COMPRESS);
-    }
-    if(_CharacterTextureRGBA) {
-        _CharacterTextureRGBA->Update(tmp->GetBits(), TVPTextureFormat::RGBA,
-                                      dpitch, tTVPRect(0, 0, w, h));
-    }
+    tTVPRect source;
+    auto *texture = PrepareTextSource(GetRenderManager(), tmp->GetBits(),
+                                      dpitch, w, h, source);
     tmp->Release();
+    if(!texture)
+        return false;
 
     static iTVPRenderMethod *method =
         TVPGetRenderManager()->GetRenderMethod("AlphaBlend_d");
@@ -1096,7 +1095,7 @@ bool tTVPNativeBaseBitmap::InternalBlendTextVerticalGradient(
     method->SetParameterOpa(opa_id, dtdata->opa);
 
     tRenderTexRectArray::Element src_tex[] = {tRenderTexRectArray::Element(
-        _CharacterTextureRGBA, tTVPRect(0, 0, w, h))};
+        texture, source)};
     TVPGetRenderManager()->OperateRect(
         method, GetTextureForRender(method->IsBlendTarget(), &drect), nullptr,
         drect, tRenderTexRectArray(src_tex));
@@ -1932,36 +1931,10 @@ void tTVPNativeBaseBitmap::FlushPendingTextDraws() {
                     }
                 }
 
-                if(_CharacterTextureRGBA) {
-                    if(_CharacterTextureRGBA->GetFormat() !=
-                       TVPTextureFormat::RGBA) {
-                        _CharacterTextureRGBA->Release();
-                        _CharacterTextureRGBA = nullptr;
-                    }
-                }
-                const tjs_int texturew =
-                    std::max(batch_w, TVPTextScratchTextureMinSize());
-                const tjs_int textureh =
-                    std::max(batch_h, TVPTextScratchTextureMinSize());
-                if(!_CharacterTextureRGBA) {
-                    _CharacterTextureRGBA = GetRenderManager()->CreateTexture2D(
-                        nullptr, 0, texturew, textureh, TVPTextureFormat::RGBA,
-                        RENDER_CREATE_TEXTURE_FLAG_NO_COMPRESS);
-                } else if(_CharacterTextureRGBA->GetInternalWidth() <
-                              batch_w ||
-                          _CharacterTextureRGBA->GetInternalHeight() <
-                              batch_h) {
-                    _CharacterTextureRGBA->Release();
-                    _CharacterTextureRGBA = GetRenderManager()->CreateTexture2D(
-                        nullptr, 0, texturew, textureh, TVPTextureFormat::RGBA,
-                        RENDER_CREATE_TEXTURE_FLAG_NO_COMPRESS);
-                }
-                if(_CharacterTextureRGBA) {
-                    _CharacterTextureRGBA->Update(
-                        tmp->GetBits(), TVPTextureFormat::RGBA, dpitch,
-                        tTVPRect(0, 0, batch_w, batch_h));
-                }
-                if(!_CharacterTextureRGBA)
+                tTVPRect source;
+                auto *texture = PrepareTextSource(
+                    GetRenderManager(), bits, dpitch, batch_w, batch_h, source);
+                if(!texture)
                     return false;
 
                 static iTVPRenderMethod *method =
@@ -1970,8 +1943,7 @@ void tTVPNativeBaseBitmap::FlushPendingTextDraws() {
                 method->SetParameterOpa(opa_id, dtdata.opa);
                 tRenderTexRectArray::Element src_tex[] = {
                     tRenderTexRectArray::Element(
-                        _CharacterTextureRGBA,
-                        tTVPRect(0, 0, batch_w, batch_h))};
+                        texture, source)};
                 TVPGetRenderManager()->OperateRect(
                     method,
                     GetTextureForRender(method->IsBlendTarget(), &batch_rect),
@@ -2309,39 +2281,10 @@ void tTVPNativeBaseBitmap::DrawTextMultiple(
                 }
             }
 
-            if(_CharacterTextureRGBA) {
-                if(_CharacterTextureRGBA->GetFormat() !=
-                   TVPTextureFormat::RGBA) {
-                    _CharacterTextureRGBA->Release();
-                    _CharacterTextureRGBA = nullptr;
-                }
-            }
-            const tjs_int texturew =
-                std::max(batch_w, TVPTextScratchTextureMinSize());
-            const tjs_int textureh =
-                std::max(batch_h, TVPTextScratchTextureMinSize());
-            if(!_CharacterTextureRGBA) {
-                _CharacterTextureRGBA = GetRenderManager()->CreateTexture2D(
-                    nullptr, 0, texturew, textureh, TVPTextureFormat::RGBA,
-                    RENDER_CREATE_TEXTURE_FLAG_NO_COMPRESS);
-            } else if(_CharacterTextureRGBA->GetInternalWidth() < batch_w ||
-                      _CharacterTextureRGBA->GetInternalHeight() < batch_h) {
-                _CharacterTextureRGBA->Release();
-                _CharacterTextureRGBA = GetRenderManager()->CreateTexture2D(
-                    nullptr, 0, texturew, textureh, TVPTextureFormat::RGBA,
-                    RENDER_CREATE_TEXTURE_FLAG_NO_COMPRESS);
-            }
-
-            if(_CharacterTextureRGBA) {
-                _CharacterTextureRGBA->Update(
-                    tmp->GetBits(), TVPTextureFormat::RGBA, dpitch,
-                    tTVPRect(0, 0, batch_w, batch_h));
-            }
-            // The scratch bitmap is owned by the shared pool above and is
-            // rewritten from (0,0) by the next batch, so it is not released
-            // here.
-
-            if(!_CharacterTextureRGBA)
+            tTVPRect source;
+            auto *texture = PrepareTextSource(
+                GetRenderManager(), bits, dpitch, batch_w, batch_h, source);
+            if(!texture)
                 return false;
 
             static iTVPRenderMethod *method =
@@ -2351,8 +2294,7 @@ void tTVPNativeBaseBitmap::DrawTextMultiple(
 
             tRenderTexRectArray::Element src_tex[] = {
                 tRenderTexRectArray::Element(
-                    _CharacterTextureRGBA,
-                    tTVPRect(0, 0, batch_w, batch_h))};
+                    texture, source)};
             TVPGetRenderManager()->OperateRect(
                 method, GetTextureForRender(method->IsBlendTarget(),
                                             &batch_rect),

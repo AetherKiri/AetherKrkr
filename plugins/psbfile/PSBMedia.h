@@ -3,6 +3,7 @@
 //
 #pragma once
 
+#include <chrono>
 #include <list>
 #include <mutex>
 #include <unordered_set>
@@ -26,6 +27,7 @@ namespace PSB {
         uint64_t missCount = 0;
     };
 
+    class PSBFile;
     class PSBMedia;
     bool GetPSBMediaCacheStats(PSBMediaCacheStats &outStats);
     void SetPSBMediaCacheBudget(size_t maxEntries, size_t maxBytes);
@@ -63,6 +65,8 @@ namespace PSB {
         void add(const std::string &name,
                  const std::shared_ptr<PSBResource> &resource,
                  const ImageMetadata *imageMeta = nullptr);
+        bool canSkipImageCompanions(const std::string &name) const;
+        void registerPimg(const std::string &name, const PSBFile &file);
         void removeByPrefix(const std::string &prefix);
         void clear();
         void setCacheBudget(size_t maxEntries, size_t maxBytes);
@@ -85,11 +89,13 @@ namespace PSB {
             PSBCompressType compress = PSBCompressType::ByName;
             std::vector<uint8_t> palette;
         };
-        struct CacheEntry {
+        struct ResourceData {
             std::shared_ptr<PSBResource> resource;
             std::shared_ptr<std::vector<uint8_t>> convertedImage;
             CachedImageInfo imageInfo;
             bool hasImageInfo = false;
+        };
+        struct CacheEntry : ResourceData {
             size_t sizeBytes = 0;
             std::list<std::string>::iterator lruIt;
         };
@@ -152,11 +158,19 @@ namespace PSB {
         std::string canonicalizeKey(const std::string &key) const;
         std::vector<std::string> discoverMotionArchives(
             const std::string &request);
-        ResourceMap::iterator findBySuffixLocked(const std::string &key);
+        const std::string *resolveKeyLocked(const std::string &key) const;
+        void addResource(const std::string &key,
+                         const std::shared_ptr<PSBResource> &resource,
+                         const ImageMetadata *imageMeta, ResourceData *requested);
+        void registerArchive(const std::string &archive, const PSBFile &file,
+                             const std::string &key, ResourceData *requested);
         bool tryLazyLoadArchive(const std::string &key,
-                                bool reloadIfLoaded = false);
+                                bool forceReload = false,
+                                ResourceData *requested = nullptr);
         void touchLocked(CacheEntry &entry);
         void adaptBudgetByMemoryPressureLocked();
+        size_t entryLimitLocked() const;
+        std::chrono::steady_clock::time_point _nextPressureSample{};
         void evictIfNeededLocked();
 
         int _ref = 0;
@@ -164,6 +178,7 @@ namespace PSB {
         ResourceMap _resources;
         std::list<std::string> _lru;
         size_t _bytesInUse = 0;
+        size_t _pimgEntries = 0;
         size_t _configuredMaxEntryCount = 2048;
         size_t _configuredMaxByteSize = 256ULL * 1024ULL * 1024ULL;
         size_t _maxEntryCount = 2048;
@@ -172,8 +187,8 @@ namespace PSB {
         uint64_t _missCount = 0;
         std::unordered_set<std::string> _loadedArchives;
         std::unordered_set<std::string> _failedArchives;
-        std::unordered_set<std::string> _knownResourceKeys;
-        std::unordered_set<std::string> _missingResourceKeys;
+        // Index full archive paths by leaf stem. Eviction only drops payloads.
+        std::unordered_map<std::string, std::unordered_set<std::string>> _directory;
         std::unordered_map<std::string, std::vector<LayerPosition>> _layerPositions;
         std::unordered_map<std::string, std::vector<ButtonBoundInfo>> _buttonBoundsMap;
         mutable std::mutex _motionDiscoveryMutex;

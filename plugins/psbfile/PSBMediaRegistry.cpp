@@ -492,6 +492,12 @@ namespace PSB {
     }
 
     void registerRootResources(const ttstr &container, const PSBFile &file) {
+        if(file.getType() == PSBType::Pimg) {
+            initPSBMedia();
+            if(auto *media = GetGlobalPSBMedia())
+                media->registerPimg(container.AsStdString(), file);
+            return;
+        }
         registerRootResources(container, file.getObjects());
         registerImageAliasesForContainer(GetGlobalPSBMedia(), container, file);
         registerMotionSliceSetForContainer(GetGlobalPSBMedia(), container, file);
@@ -502,6 +508,11 @@ namespace PSB {
         initPSBMedia();
         auto *psbMedia = GetGlobalPSBMedia();
         if(psbMedia == nullptr) {
+            return;
+        }
+        if(file.getType() == PSBType::Pimg) {
+            for(const auto &container : containers)
+                psbMedia->registerPimg(container.AsStdString(), file);
             return;
         }
         // The metadata walk is independent of both container name and alias.

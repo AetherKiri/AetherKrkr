@@ -340,8 +340,9 @@ namespace PSB {
             return result;
         }
 
+        template <typename Add>
         void RegisterValueResourcesIntoMedia(
-            PSBMedia &media, const std::string &archiveKey,
+            const Add &add, const std::string &archiveKey,
             const std::shared_ptr<IPSBValue> &value,
             std::vector<std::string> &path,
             const std::shared_ptr<spdlog::logger> &logger,
@@ -356,7 +357,7 @@ namespace PSB {
                     return;
                 }
                 const std::string name = JoinResourcePath(path);
-                media.add(archiveKey + "/" + name, resource);
+                add(archiveKey + "/" + name, resource, nullptr);
                 if(logger && logged < 120 && IsDebugPSBArchive(archiveKey)) {
                     logger->info("psb register: {}/{}", archiveKey, name);
                     ++logged;
@@ -369,7 +370,7 @@ namespace PSB {
                 for(const auto &[key, child] : *dict) {
                     path.push_back(key);
                     RegisterValueResourcesIntoMedia(
-                        media, archiveKey, child, path, logger, logged);
+                        add, archiveKey, child, path, logger, logged);
                     path.pop_back();
                 }
                 return;
@@ -380,7 +381,7 @@ namespace PSB {
                 for(size_t index = 0; index < list->size(); ++index) {
                     path.push_back(std::to_string(index));
                     RegisterValueResourcesIntoMedia(
-                        media, archiveKey,
+                        add, archiveKey,
                         (*list)[static_cast<int>(index)], path, logger, logged);
                     path.pop_back();
                 }
@@ -1169,15 +1170,17 @@ namespace PSB {
             }
         }
 
+        template <typename Add>
         void RegisterPSBResourcesIntoMedia(
-            PSBMedia &media, PSBFile &psb, const std::string &archiveKey) {
+            PSBMedia &media, const PSBFile &psb, const std::string &archiveKey,
+            const Add &add) {
             auto logger = IsDebugPSBArchive(archiveKey) ? LOGGER : nullptr;
             size_t logged = 0;
             const auto objs = psb.getObjects();
             if(objs) {
                 std::vector<std::string> path;
                 RegisterValueResourcesIntoMedia(
-                    media, archiveKey,
+                    add, archiveKey,
                     std::const_pointer_cast<PSBDictionary>(objs),
                     path, logger, logged);
             }
@@ -1197,7 +1200,7 @@ namespace PSB {
                 const std::string name = image->getName();
                 if(name.empty())
                     continue;
-                media.add(archiveKey + "/" + name, resource, image);
+                add(archiveKey + "/" + name, resource, image);
                 if(logger && logged < 120 && IsDebugPSBArchive(archiveKey)) {
                     logger->info("psb register: {}/{}", archiveKey, name);
                     ++logged;
@@ -1208,8 +1211,7 @@ namespace PSB {
                     const std::string indexedName =
                         std::to_string(resourceIndex) + ".tlg";
                     if(indexedName != name) {
-                        media.add(archiveKey + "/" + indexedName, resource,
-                                  image);
+                        add(archiveKey + "/" + indexedName, resource, image);
                         if(logger && logged < 120 &&
                            IsDebugPSBArchive(archiveKey)) {
                             logger->info("psb register alias: {}/{} -> {}",
@@ -1265,6 +1267,31 @@ namespace PSB {
             }
         }
     } // namespace
+
+    void PSBMedia::registerArchive(const std::string &archive, const PSBFile &file,
+                                   const std::string &key, ResourceData *requested) {
+        RegisterPSBResourcesIntoMedia(*this, file, archive,
+            [&](const std::string &name,
+                const std::shared_ptr<PSBResource> &resource,
+                const ImageMetadata *meta) {
+                const auto normalized = canonicalizeKey(name);
+                addResource(normalized, resource, meta,
+                            requested && normalized == key ? requested : nullptr);
+            });
+    }
+
+    void PSBMedia::registerPimg(const std::string &name, const PSBFile &file) {
+        const auto archive = canonicalizeKey(name);
+        if(archive.empty() || !file.getObjects())
+            return;
+        registerArchive(archive, file, {}, nullptr);
+        // Publish completeness only after both the object tree and the image
+        // aliases are registered. Optional mask/province misses can now stop
+        // at the directory without reopening the container.
+        std::lock_guard<std::mutex> lock(_mutex);
+        _loadedArchives.insert(archive);
+        _failedArchives.erase(archive);
+    }
 
     PSBMedia::PSBMedia() {
         _ref = 1;
@@ -1366,6 +1393,12 @@ namespace PSB {
     }
 
     void PSBMedia::adaptBudgetByMemoryPressureLocked() {
+        // Registering a single image pack can insert thousands of entries.
+        // Sampling once a second avoids two Android proc reads per insert.
+        const auto now = std::chrono::steady_clock::now();
+        if(now < _nextPressureSample)
+            return;
+        _nextPressureSample = now + std::chrono::seconds(1);
         const tjs_int self_used_mb = TVPGetSelfUsedMemory();
         const tjs_int free_mb = TVPGetSystemFreeMemory();
 
@@ -1384,46 +1417,57 @@ namespace PSB {
         _maxByteSize = max_byte_size;
     }
 
-    PSBMedia::ResourceMap::iterator
-    PSBMedia::findBySuffixLocked(const std::string &key) {
-        auto matched = _resources.end();
-        size_t matchCount = 0;
-        std::string firstMatch;
-        std::string secondMatch;
+    static std::string ResourceStem(const std::string &key) {
+        return StripExtension(key.substr(key.find_last_of("/>") + 1));
+    }
 
-        for(auto it = _resources.begin(); it != _resources.end(); ++it) {
-            const auto &stored = it->first;
-            if(stored.size() < key.size()) {
+    const std::string *PSBMedia::resolveKeyLocked(const std::string &key) const {
+        const auto bucket = _directory.find(ResourceStem(key));
+        if(bucket == _directory.end())
+            return nullptr;
+        const auto &paths = bucket->second;
+        auto exact = paths.find(key);
+        if(exact != paths.end())
+            return &*exact;
+        const std::string *match = nullptr;
+        for(const auto &stored : paths) {
+            if(stored.size() <= key.size())
                 continue;
+            const auto offset = stored.size() - key.size();
+            const char separator = stored[offset - 1];
+            if((separator == '/' || separator == '>') &&
+               stored.compare(offset, key.size(), key) == 0) {
+                if(match)
+                    return nullptr; // ambiguous, even if only one is resident
+                match = &stored;
             }
-            if(stored.compare(stored.size() - key.size(), key.size(), key) != 0) {
-                continue;
-            }
-            if(stored.size() == key.size()) {
-                return it;
-            }
+        }
+        return match;
+    }
 
-            const char boundary = stored[stored.size() - key.size() - 1];
-            if(boundary == '/' || boundary == '>') {
-                if(matchCount == 0) {
-                    matched = it;
-                    firstMatch = stored;
-                } else if(matchCount == 1) {
-                    secondMatch = stored;
-                }
-                ++matchCount;
-            }
-        }
+    bool PSBMedia::canSkipImageCompanions(const std::string &name) const {
+        const auto key = canonicalizeKey(name);
+        if(key.find(".pimg/") == std::string::npos)
+            return false;
+        std::lock_guard<std::mutex> lock(_mutex);
+        const auto *resolved = resolveKeyLocked(key);
+        if(!resolved || !_loadedArchives.count(ArchiveBoundaryKey(*resolved)))
+            return false;
+        // A companion may use a different extension. Fall back to the
+        // engine's normal search if any matching stem has been registered.
+        const auto stem = ResourceStem(key);
+        return !_directory.count(stem + "_m") && !_directory.count(stem + "_p");
+    }
 
-        if(matchCount == 1) {
-            return matched;
-        }
-        if(matchCount > 1) {
-            LOGGER->debug(
-                "PSB media cache ambiguous suffix-hit rejected: {} -> {}, {}{}",
-                key, firstMatch, secondMatch, matchCount > 2 ? ", ..." : "");
-        }
-        return _resources.end();
+    size_t PSBMedia::entryLimitLocked() const {
+        // Keep compact UI packs together under pressure. Bound the allowance
+        // by total payload bytes and the normal desktop entry count. Every
+        // non-PIMG resource still counts against the pressure limit.
+        constexpr size_t compactBytes = 8u * 1024u * 1024u;
+        constexpr size_t compactLimit = 2048;
+        if(_bytesInUse > compactBytes || _maxEntryCount >= compactLimit)
+            return _maxEntryCount;
+        return std::min(compactLimit, _maxEntryCount + _pimgEntries);
     }
 
     void PSBMedia::evictIfNeededLocked() {
@@ -1432,7 +1476,7 @@ namespace PSB {
         size_t evictedCount = 0;
         size_t evictedBytes = 0;
         size_t pinnedScans = 0;
-        while((_resources.size() > _maxEntryCount || _bytesInUse > _maxByteSize) &&
+        while((_resources.size() > entryLimitLocked() || _bytesInUse > _maxByteSize) &&
               !_lru.empty() && pinnedScans < _lru.size()) {
             const std::string victimKey = _lru.back();
             _lru.pop_back();
@@ -1452,6 +1496,8 @@ namespace PSB {
             evictedCount++;
             evictedBytes += it->second.sizeBytes;
             _bytesInUse -= it->second.sizeBytes;
+            if(victimKey.find(".pimg/") != std::string::npos)
+                --_pimgEntries;
             _resources.erase(it);
         }
 
@@ -1467,88 +1513,51 @@ namespace PSB {
         const auto key = canonicalizeKey(name.AsStdString());
         {
             std::lock_guard<std::mutex> lock(_mutex);
-            if(_resources.find(key) != _resources.end()) {
-                _hitCount++;
+            if(resolveKeyLocked(key)) {
+                ++_hitCount;
                 return true;
             }
-            const bool found = findBySuffixLocked(key) != _resources.end();
-            if(found)
-                _hitCount++;
-            else
-                _missCount++;
-            if(found)
-                return true;
+            ++_missCount;
         }
-        if(!tryLazyLoadArchive(key, true))
+        if(!tryLazyLoadArchive(key))
             return false;
         std::lock_guard<std::mutex> lock(_mutex);
-        if(_resources.find(key) != _resources.end()) {
-            _hitCount++;
-            return true;
-        }
-        const bool found = findBySuffixLocked(key) != _resources.end();
-        if(found)
-            _hitCount++;
-        else
-            _missCount++;
-        return found;
+        return resolveKeyLocked(key) != nullptr;
     }
 
     tTJSBinaryStream *PSBMedia::Open(const ttstr &name, tjs_uint32 flags) {
         (void)flags;
-        const auto key = canonicalizeKey(name.AsStdString());
-
-        std::shared_ptr<PSBResource> res;
-        std::shared_ptr<std::vector<uint8_t>> convertedImage;
-        CachedImageInfo imageInfo;
-        bool hasImageInfo = false;
-        std::string resolvedKey;
+        auto resolvedKey = canonicalizeKey(name.AsStdString());
+        ResourceData data;
         {
             std::lock_guard<std::mutex> lock(_mutex);
-            auto it = _resources.find(key);
-            if(it == _resources.end()) {
-                it = findBySuffixLocked(key);
-                if(it != _resources.end()) {
-                    LOGGER->debug("PSB media cache suffix-hit: {} -> {}", key,
-                                  it->first);
-                }
-            }
-            if(it != _resources.end() && it->second.resource != nullptr) {
-                _hitCount++;
+            if(const auto *known = resolveKeyLocked(resolvedKey))
+                resolvedKey = *known;
+            auto it = _resources.find(resolvedKey);
+            if(it != _resources.end()) {
+                ++_hitCount;
                 touchLocked(it->second);
-                res = it->second.resource;
-                convertedImage = it->second.convertedImage;
-                imageInfo = it->second.imageInfo;
-                hasImageInfo = it->second.hasImageInfo;
-                resolvedKey = it->first;
+                data = it->second;
             }
         }
-
-        if(!res && tryLazyLoadArchive(key, true)) {
+        // Capture the requested bytes and metadata as they are registered.
+        // A larger-than-cache archive may evict them again before it finishes.
+        if(!data.resource) {
+            const bool loaded = tryLazyLoadArchive(resolvedKey, false, &data);
             std::lock_guard<std::mutex> lock(_mutex);
-            auto it = _resources.find(key);
-            if(it == _resources.end()) {
-                it = findBySuffixLocked(key);
-                if(it != _resources.end()) {
-                    LOGGER->debug("PSB media cache suffix-hit(after-load): {} -> {}",
-                                  key, it->first);
-                }
-            }
-            if(it != _resources.end() && it->second.resource != nullptr) {
-                _hitCount++;
-                touchLocked(it->second);
-                res = it->second.resource;
-                convertedImage = it->second.convertedImage;
-                imageInfo = it->second.imageInfo;
-                hasImageInfo = it->second.hasImageInfo;
-                resolvedKey = it->first;
+            if(loaded && data.resource)
+                ++_hitCount;
+            else {
+                ++_missCount;
+                data = {};
             }
         }
-
+        const auto &res = data.resource;
+        auto &convertedImage = data.convertedImage;
+        const auto &imageInfo = data.imageInfo;
+        const bool hasImageInfo = data.hasImageInfo;
         if(!res) {
-            std::lock_guard<std::mutex> lock(_mutex);
-            _missCount++;
-            LOGGER->warn("PSB media cache miss: {}", key);
+            LOGGER->warn("PSB media cache miss: {}", resolvedKey);
             TVPThrowExceptionMessage(TJS_W("%1:cannot open psb resource"),
                                      name);
             return nullptr;
@@ -1581,7 +1590,7 @@ namespace PSB {
             if(convertedImage) {
                 std::lock_guard<std::mutex> lock(_mutex);
                 auto it = _resources.find(resolvedKey);
-                if(it != _resources.end()) {
+                if(it != _resources.end() && it->second.resource == res) {
                     _bytesInUse -= it->second.sizeBytes;
                     it->second.convertedImage = convertedImage;
                     it->second.sizeBytes = CalcEntryFootprint(it->second);
@@ -1612,46 +1621,25 @@ namespace PSB {
     }
 
     bool PSBMedia::tryLazyLoadArchive(const std::string &key,
-                                      bool reloadIfLoaded) {
+                                      bool forceReload, ResourceData *requested) {
         const auto archiveKey = ArchiveBoundaryKey(key);
         if(archiveKey.empty() || archiveKey == key)
             return false;
-        bool shouldAttemptLoad = false;
+        bool firstLoad;
         {
             std::lock_guard<std::mutex> lock(_mutex);
-            if(_missingResourceKeys.find(key) != _missingResourceKeys.end()) {
-                return false;
-            }
             // A parse/decryption failure applies to the complete archive, not
             // just the requested child resource.  E-mote archives can expose
             // resources through their dedicated runtime while remaining
             // unreadable by the generic PSB loader; retrying that same parse
             // for every missing child caused hundreds of exceptions and
             // synchronous I/O stalls during dialogue playback.
-            if(_failedArchives.find(archiveKey) != _failedArchives.end()) {
-                _missingResourceKeys.insert(key);
+            if(_failedArchives.count(archiveKey))
                 return false;
-            }
-            const std::string archivePrefix = archiveKey + "/";
-            bool archiveHasLiveResources = false;
-            for(const auto &entry : _resources) {
-                if(entry.first.rfind(archivePrefix, 0) == 0) {
-                    archiveHasLiveResources = true;
-                    break;
-                }
-            }
-            const bool knownResource =
-                _knownResourceKeys.find(key) != _knownResourceKeys.end();
-            const bool firstLoad = _loadedArchives.insert(archiveKey).second;
-            shouldAttemptLoad =
-                firstLoad ||
-                (reloadIfLoaded && (knownResource || !archiveHasLiveResources));
-            if(!shouldAttemptLoad && !knownResource) {
-                _missingResourceKeys.insert(key);
-            }
+            firstLoad = !_loadedArchives.count(archiveKey);
+            if(!firstLoad && !forceReload && !resolveKeyLocked(key))
+                return false;
         }
-        if(!shouldAttemptLoad)
-            return false;
 
         if(IsVerbosePSBDebugEnabled()) {
             LOGGER->info("PSB lazy-load request: key={} archive={}", key,
@@ -1699,7 +1687,12 @@ namespace PSB {
             } else {
                 LOGGER->debug("PSB lazy-load archive: {}", archiveKey);
             }
-            RegisterPSBResourcesIntoMedia(*this, *psb, archiveKey);
+            registerArchive(archiveKey, *psb, key, requested);
+            {
+                std::lock_guard<std::mutex> lock(_mutex);
+                _loadedArchives.insert(archiveKey);
+                _failedArchives.erase(archiveKey);
+            }
             // The generic registration above owns ordinary PSB resources.
             // Add only the authored motion slice mapping here; repeating the
             // full object/resource walk would replace cache entries and
@@ -1714,7 +1707,12 @@ namespace PSB {
             // The layer is only published after a complete decode, so this
             // cannot expose a partially rendered image or alter scene order.
             const char *prefetchEnv = std::getenv("AETHERKIRI_PSB_PREFETCH");
-            if(prefetchEnv == nullptr || *prefetchEnv != '0') {
+            // A worker opens storage with TVPCreateStreamCS held. Queuing
+            // another prefetch here would acquire TVPGraphicCacheMutex in
+            // the opposite order to Layer.loadImages. Never recursively warm
+            // an archive while restoring one of its evicted members either.
+            if(firstLoad && !TVPIsImageLoaderThread() &&
+               (prefetchEnv == nullptr || *prefetchEnv != '0')) {
                 const std::string archiveBase =
                     LowerAscii(Basename(archiveKey));
                 const bool pimgPrefetchCandidate =
@@ -1784,17 +1782,6 @@ namespace PSB {
                     }
                 }
             }
-            {
-                std::lock_guard<std::mutex> lock(_mutex);
-                _failedArchives.erase(archiveKey);
-                const bool found = _resources.find(key) != _resources.end() ||
-                    findBySuffixLocked(key) != _resources.end();
-                if(found) {
-                    _missingResourceKeys.erase(key);
-                } else {
-                    _missingResourceKeys.insert(key);
-                }
-            }
             return true;
         } catch(const std::exception &e) {
             std::lock_guard<std::mutex> lock(_mutex);
@@ -1827,12 +1814,15 @@ namespace PSB {
             return;
         }
 
-        const auto key = canonicalizeKey(name);
-        const size_t incomingSize = resource->data.size();
+        addResource(canonicalizeKey(name), resource, imageMeta, nullptr);
+    }
 
+    void PSBMedia::addResource(const std::string &key,
+                               const std::shared_ptr<PSBResource> &resource,
+                               const ImageMetadata *imageMeta,
+                               ResourceData *requested) {
         std::lock_guard<std::mutex> lock(_mutex);
-        _knownResourceKeys.insert(key);
-        _missingResourceKeys.erase(key);
+        _directory[ResourceStem(key)].insert(key);
         auto it = _resources.find(key);
         if(it != _resources.end()) {
             const bool sameResource =
@@ -1913,10 +1903,14 @@ namespace PSB {
             entry.sizeBytes = CalcEntryFootprint(entry);
             entry.lruIt = _lru.begin();
             size_t entrySize = entry.sizeBytes;
-            _resources.emplace(key, std::move(entry));
+            it = _resources.emplace(key, std::move(entry)).first;
+            if(key.find(".pimg/") != std::string::npos)
+                ++_pimgEntries;
             _bytesInUse += entrySize;
         }
 
+        if(requested)
+            *requested = it->second;
         evictIfNeededLocked();
     }
 
@@ -1926,8 +1920,7 @@ namespace PSB {
         _configuredMaxByteSize = ClampSizeT(
             maxBytes, 256ULL * 1024ULL * 1024ULL,
             512ULL * 1024ULL * 1024ULL);
-        _maxEntryCount = _configuredMaxEntryCount;
-        _maxByteSize = _configuredMaxByteSize;
+        _nextPressureSample = {};
         evictIfNeededLocked();
     }
 
@@ -1935,7 +1928,7 @@ namespace PSB {
         std::lock_guard<std::mutex> lock(_mutex);
         PSBMediaCacheStats stats;
         stats.entryCount = _resources.size();
-        stats.entryLimit = _maxEntryCount;
+        stats.entryLimit = entryLimitLocked();
         stats.bytesInUse = _bytesInUse;
         stats.byteLimit = _maxByteSize;
         stats.hitCount = _hitCount;
@@ -1954,13 +1947,30 @@ namespace PSB {
             if(it->first.rfind(normalizedPrefix, 0) == 0) {
                 _bytesInUse -= it->second.sizeBytes;
                 _lru.erase(it->second.lruIt);
-                _knownResourceKeys.erase(it->first);
-                _missingResourceKeys.erase(it->first);
+                if(it->first.find(".pimg/") != std::string::npos)
+                    --_pimgEntries;
                 it = _resources.erase(it);
                 continue;
             }
             ++it;
         }
+        auto eraseMatching = [&](auto &keys) {
+            for(auto it = keys.begin(); it != keys.end();) {
+                if(it->rfind(normalizedPrefix, 0) == 0)
+                    it = keys.erase(it);
+                else
+                    ++it;
+            }
+        };
+        for(auto it = _directory.begin(); it != _directory.end();) {
+            eraseMatching(it->second);
+            if(it->second.empty())
+                it = _directory.erase(it);
+            else
+                ++it;
+        }
+        eraseMatching(_loadedArchives);
+        eraseMatching(_failedArchives);
         if(!normalizedPrefix.empty()) {
             std::string archiveKey = normalizedPrefix;
             archiveKey.pop_back();
@@ -1991,14 +2001,15 @@ namespace PSB {
         {
             std::lock_guard<std::mutex> lock(_mutex);
             _resources.clear();
+            _pimgEntries = 0;
             _lru.clear();
             _bytesInUse = 0;
             _hitCount = 0;
             _missCount = 0;
             _loadedArchives.clear();
             _failedArchives.clear();
-            _knownResourceKeys.clear();
-            _missingResourceKeys.clear();
+            _directory.clear();
+            _nextPressureSample = {};
             _motionSliceSets.clear();
             _motionSliceAliases.clear();
             _motionSliceGeneration = 0;

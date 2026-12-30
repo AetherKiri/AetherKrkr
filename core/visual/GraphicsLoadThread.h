@@ -115,6 +115,7 @@ public:
 // immutable PSB/PIMG resources before a scene transition without publishing
 // a partially decoded layer.
 void TVPPreloadGraphic(const ttstr &name);
+bool TVPIsImageLoaderThread();
 
 // Resolve an optional extension and skip images requiring mask/province merging.
 void TVPPreloadStandaloneGraphic(ttstr name);
