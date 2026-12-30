@@ -3,7 +3,8 @@
 #include <stdexcept>
 #include <utility>
 
-#ifndef __EMSCRIPTEN__
+#if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__) && \
+    !defined(KRKR_USE_PTHREAD_SCRIPT_LOOP)
 // https://github.com/edubart/minicoro at 02dad0f8b7cbb12fe6e216ae7a76db15ca55cd7b
 #define MINICORO_IMPL
 #define MCO_API static
@@ -80,27 +81,35 @@ void TVPStopHostScriptLoop() {
     loop = {};
 }
 #else
-// Godot loads this code as a pthread-enabled Wasm side module. The main
-// module does not provide Asyncify. Park the actual script stack on one
-// worker and hand execution back to the host at the same yield points as
-// native builds. The two threads must never dispatch the VM concurrently.
+// Android opens a game on a temporary thread before the owner takes over.
+// A suspended native stack can retain pointers into the first thread's TLS,
+// and ART requires Java calls to use a registered thread stack. Keep TJS on
+// one pthread, as on Web where the host does not provide Asyncify. Only the
+// host or the script thread may dispatch the VM at a time.
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <pthread.h>
 
 namespace {
-struct WebScriptLoop {
+struct HostRequest {
+    const std::function<void()> &operation;
+    std::exception_ptr error;
+};
+
+struct ThreadedScriptLoop {
     pthread_t thread{};
     std::mutex mutex;
     std::condition_variable changed;
     void (*step)() = nullptr;
     std::exception_ptr error;
+    HostRequest *request = nullptr;
     bool started = false;
     bool running = false;
     bool stopping = false;
 
     static void *run(void *data) {
-        auto &loop = *static_cast<WebScriptLoop *>(data);
+        auto &loop = *static_cast<ThreadedScriptLoop *>(data);
         std::unique_lock<std::mutex> lock(loop.mutex);
         while(!loop.stopping) {
             loop.changed.wait(lock, [&loop] { return loop.running || loop.stopping; });
@@ -127,6 +136,25 @@ struct WebScriptLoop {
         return !stopping;
     }
 
+    void waitForScript(std::unique_lock<std::mutex> &lock) {
+        // A script may need a synchronous render operation before it can
+        // yield. Service it here without advancing a frame or reentering TJS.
+        while(running) {
+            changed.wait(lock, [this] { return !running || request; });
+            if(!request) break;
+            auto &call = *request;
+            lock.unlock();
+            try {
+                call.operation();
+            } catch(...) {
+                call.error = std::current_exception();
+            }
+            lock.lock();
+            request = nullptr;
+            changed.notify_one();
+        }
+    }
+
     void start() {
         pthread_attr_t attr;
         if(pthread_attr_init(&attr) != 0)
@@ -138,11 +166,28 @@ struct WebScriptLoop {
         started = true;
     }
 };
-WebScriptLoop loop;
+ThreadedScriptLoop loop;
 }
+
+#if defined(__ANDROID__) || defined(KRKR_USE_PTHREAD_SCRIPT_LOOP)
+void TVPRunOnScriptHost(const std::function<void()> &operation) {
+    std::unique_lock<std::mutex> lock(loop.mutex);
+    if(!loop.started || !pthread_equal(pthread_self(), loop.thread)) {
+        lock.unlock();
+        operation();
+        return;
+    }
+    HostRequest request{operation, {}};
+    loop.request = &request;
+    loop.changed.notify_one();
+    loop.changed.wait(lock, [] { return !loop.request; });
+    if(request.error) std::rethrow_exception(request.error);
+}
+#endif
 
 void TVPRunHostScriptStep(void (*step)()) {
     std::unique_lock<std::mutex> lock(loop.mutex);
+    if(loop.stopping) return;
     if(!loop.started) loop.start();
     if(pthread_equal(pthread_self(), loop.thread)) {
         lock.unlock();
@@ -152,13 +197,14 @@ void TVPRunHostScriptStep(void (*step)()) {
     if(!loop.step) loop.step = step;
     loop.running = true;
     loop.changed.notify_one();
-    loop.changed.wait(lock, [] { return !loop.running; });
+    loop.waitForScript(lock);
     if(loop.error)
         std::rethrow_exception(std::exchange(loop.error, nullptr));
 }
 
 bool TVPYieldHostModal() {
     std::unique_lock<std::mutex> lock(loop.mutex);
+    if(loop.stopping) return false;
     if(!loop.started || !pthread_equal(pthread_self(), loop.thread))
         throw std::runtime_error("Cannot suspend outside a KiriKiri script step");
     return loop.wait(lock);
@@ -168,7 +214,11 @@ void TVPStopHostScriptLoop() {
     std::unique_lock<std::mutex> lock(loop.mutex);
     if(!loop.started) return;
     loop.stopping = true;
+    if(pthread_equal(pthread_self(), loop.thread)) return;
+    // A cancelled modal still needs to unwind on the script thread.
+    loop.running = loop.step != nullptr;
     loop.changed.notify_one();
+    loop.waitForScript(lock);
     lock.unlock();
     pthread_join(loop.thread, nullptr);
     lock.lock();

@@ -165,6 +165,13 @@ JNIEnv* JniHelper::getEnv() {
             LOGE("JniHelper::getEnv: failed to attach thread");
             return nullptr;
         }
+        // Only detach native threads that this helper attached. In particular,
+        // the script thread exits when the host closes and reopens a game.
+        struct Attachment {
+            JavaVM *vm;
+            ~Attachment() { vm->DetachCurrentThread(); }
+        };
+        static thread_local Attachment attachment{vm};
     } else if (status != JNI_OK) {
         LOGE("JniHelper::getEnv: GetEnv failed with status %d", status);
         return nullptr;
