@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <algorithm>
+#include <filesystem>
 #include <memory>
 
 #include "LayerImpl.h"
@@ -66,6 +67,64 @@ private:
     std::unique_ptr<tTVPSystemControl> control;
 };
 } // namespace
+
+TEST_CASE("diff image probes resolve the base image after a motion",
+          "[layer][image][diff]") {
+    ImageRuntime runtime;
+    struct Files {
+        std::filesystem::path stem = std::filesystem::temp_directory_path() /
+            TVPExtractStorageName(TVPGetTemporaryName()).AsStdString();
+        ~Files() {
+            std::error_code error;
+            for(auto suffix : {".tlg", ".png", ".dref"})
+                std::filesystem::remove(stem.string() + suffix, error);
+        }
+    } files;
+    auto *global = TVPScriptEngine->GetGlobalNoAddRef();
+    const ttstr base(files.stem.generic_string());
+    tTJSVariant stem{base};
+    global->PropSet(TJS_MEMBERENSURE, TJS_W("stem"), nullptr, &stem, global);
+    runtime.run(TJS_W(
+        "var probe = stem + '.png', opts = %[storage: stem, diff: stem];"));
+    auto write = [&](const tjs_char *suffix, const void *data, tjs_uint size) {
+        std::unique_ptr<tTJSBinaryStream> out(
+            TVPCreateStream(base + suffix, TJS_BS_WRITE));
+        REQUIRE(out);
+        out->WriteBuffer(data, size);
+    };
+    // Two #123456 pixels in a raw TLG5 block, stored as B-G, G, R-G.
+    const unsigned char tlg[] = {
+        'T', 'L', 'G', '5', '.', '0', 0, 'r', 'a', 'w', 0x1a, 3,
+        2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 21, 0, 0, 0,
+        1, 2, 0, 0, 0, 0x22, 0,
+        1, 2, 0, 0, 0, 0x34, 0,
+        1, 2, 0, 0, 0, 0xde, 0,
+    };
+    write(TJS_W(".tlg"), tlg, sizeof(tlg));
+    SECTION("a missing standalone PNG without a diff reference stays missing") {
+        CHECK_THROWS(runtime.run(
+            TJS_W("target.loadImages(probe, 0x1fffffff, opts);")));
+    }
+    const auto path = "psb://pack.dpak/" + files.stem.filename().string() + ".tlg\r\n";
+    write(TJS_W(".dref"), path.data(), static_cast<tjs_uint>(path.size()));
+    SECTION("the PNG is only a synthetic name") {
+        runtime.run(TJS_W("target.loadImages(probe, 0x1fffffff, opts);"));
+        CHECK(runtime.value(TJS_W("target.imageWidth")) == 2);
+        CHECK(runtime.value(TJS_W("target.getMainPixel(1, 0)")) == 0x123456);
+    }
+    SECTION("a real PNG takes precedence") {
+        runtime.run(TJS_W(
+            "source.fillRect(0,0,64,32,0x654321);"
+            "source.saveLayerImage(probe, 'png');"
+            "target.loadImages(probe, 0x1fffffff, opts);"));
+        CHECK(runtime.value(TJS_W("target.getMainPixel(1, 1)")) == 0x654321);
+    }
+    SECTION("ordinary requests and unrelated diffs keep missing-file errors") {
+        CHECK_THROWS(runtime.run(TJS_W("target.loadImages(probe);")));
+        CHECK_THROWS(runtime.run(TJS_W(
+            "opts.diff = 'overlay'; target.loadImages(probe, 0x1fffffff, opts);")));
+    }
+}
 
 TEST_CASE("image assignment preserves reusable hidden affine sources",
           "[layer][image][assignment]") {
