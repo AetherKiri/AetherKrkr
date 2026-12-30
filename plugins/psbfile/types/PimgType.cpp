@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cctype>
+#include <unordered_map>
 
 #include "../PSBFile.h"
 #include "PimgType.h"
@@ -31,45 +32,20 @@ namespace PSB {
     }
 
 
-    static bool equalsIgnoreCase(const std::string &left,
-                                 const std::string &right) {
-        if(left.size() != right.size()) {
-            return false;
-        }
-        return std::equal(left.begin(), left.end(), right.begin(),
-                          [](char a, char b) {
-                              return std::tolower(
-                                         static_cast<unsigned char>(a)) ==
-                                  std::tolower(static_cast<unsigned char>(b));
-                          });
-    }
-
-    static std::string basenameOfResourceName(const std::string &name) {
-        const size_t slash = name.find_last_of("/\\");
-        return slash == std::string::npos ? name : name.substr(slash + 1);
-    }
-
-    static bool resourceNameMatchesLayerId(const std::string &name,
-                                           int layerId) {
-        const std::string base = basenameOfResourceName(name);
-        const std::string id = fmt::format("{}", layerId);
-        if(equalsIgnoreCase(base, id)) {
-            return true;
-        }
-        if(base.size() <= id.size() ||
-           !equalsIgnoreCase(base.substr(0, id.size()), id)) {
-            return false;
-        }
-
-        // PIMG source entries use numeric layer ids. Match resource keys like
-        // "2245.tlg" for layer 2245, but never let layer 22 match "2245.tlg".
-        return base[id.size()] == '.';
-    }
-
     static void findPimgResources(
         const std::vector<std::unique_ptr<IResourceMetadata>> &list,
         IPSBValue *obj, bool deDuplication = true) {
         if(auto c = dynamic_cast<PSBList *>(obj)) {
+            // Numeric layer ids match the basename through its first dot.
+            // Preserve the original first-match order for duplicate ids.
+            std::unordered_map<std::string, ImageMetadata *> byId;
+            byId.reserve(list.size());
+            for(const auto &item : list) {
+                auto name = item->getName();
+                name.erase(0, name.find_last_of("/\\") + 1);
+                byId.emplace(name.substr(0, name.find('.')),
+                             dynamic_cast<ImageMetadata *>(item.get()));
+            }
             for(const auto &o : *c) {
                 auto dic = dynamic_cast<PSBDictionary *>(o.get());
                 if(!dic)
@@ -87,32 +63,10 @@ namespace PSB {
                         continue;
                     }
 
-                    auto findLayerResource =
-                        [&](const std::unique_ptr<IResourceMetadata> &item) {
-                            return resourceNameMatchesLayerId(
-                                item->getName(), layerId);
-                        };
-
-                    IResourceMetadata *foundItem = nullptr;
-
-                    auto it = std::find_if(list.begin(), list.end(),
-                                           findLayerResource);
-                    if(it != list.end()) {
-                        foundItem = it->get();
-                    }
-
-                    // 安全类型转换
-                    ImageMetadata *res = nullptr;
-                    if(foundItem) {
-                        res = dynamic_cast<ImageMetadata *>(foundItem);
-                        if(!res) {
-                            continue;
-                            LOGGER->warn("convert ImageMetadata to "
-                                         "IResourceMetadata Failed!");
-                        }
-                    } else {
+                    auto it = byId.find(std::to_string(layerId));
+                    if(it == byId.end() || !it->second)
                         continue;
-                    }
+                    auto *res = it->second;
 
                     res->setIndex(static_cast<unsigned int>(layerId));
 
@@ -183,9 +137,10 @@ namespace PSB {
     std::vector<std::unique_ptr<IResourceMetadata>>
     PimgType::collectResources(const PSBFile &psb, bool deDuplication) {
         std::vector<std::unique_ptr<IResourceMetadata>> resourceList;
-        if(psb.resources.empty())
-            resourceList.resize(psb.resources.size());
+        resourceList.reserve(psb.resources.size());
         auto objs = psb.getObjects();
+        if(!objs)
+            return resourceList;
         for(const auto &[k, v] : *objs) {
 
             if(const auto resource =

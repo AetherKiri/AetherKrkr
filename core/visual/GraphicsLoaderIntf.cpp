@@ -13,6 +13,7 @@
 
 #include <stdlib.h>
 #include "GraphicsLoaderIntf.h"
+#include "../../plugins/psbfile/PSBMedia.h"
 #include "LayerBitmapIntf.h"
 #include "LayerIntf.h"
 #include "StorageIntf.h"
@@ -1857,6 +1858,18 @@ tTVPGraphicHandlerType *TVPFindGraphicLoadHandler(ttstr &_name, ttstr *maskname,
         TVPThrowExceptionMessage(TVPUnknownGraphicFormat, name);
     ttstr retname(name);
 
+    if((maskname || provincename) && name.StartsWith(TJS_W("psb://"))) {
+        auto *media = PSB::GetGlobalPSBMedia();
+        if(media && media->canSkipImageCompanions(
+                        name.SubString(6, name.GetLen() - 6).AsStdString())) {
+            if(maskname)
+                maskname->Clear();
+            if(provincename)
+                provincename->Clear();
+            _name = name;
+            return handler;
+        }
+    }
     if(maskname) {
         // mask image handling ( addding _m suffix with the filename )
         while(true) {
