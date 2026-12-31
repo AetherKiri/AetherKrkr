@@ -12,6 +12,14 @@
 #include "../../external/minicoro/minicoro.h"
 
 namespace {
+// An async startup step can yield on the loader and resume on the owner.
+// If Clang inlines mco_yield into the loop it can keep the loader's TLS
+// address across the stack switch. Each yield must clear the *current*
+// thread's running coroutine, or the next tick skips the script stack.
+MCO_NO_INLINE mco_result yieldScript(mco_coro *co) {
+    return mco_yield(co);
+}
+
 // The embedded runtime owns one session. Keep execution on the host thread
 // so rendering, input and the script VM never run concurrently. Only yield
 // at a modal wait or after a complete step, outside the bridge's frame loop.
@@ -31,7 +39,7 @@ struct ScriptLoop {
             }
             loop.step = nullptr;
             if(!loop.stopping)
-                mco_yield(co);
+                yieldScript(co);
         }
     }
 
@@ -65,7 +73,7 @@ void TVPRunHostScriptStep(void (*step)()) {
 bool TVPYieldHostModal() {
     if(loop.stopping) return false;
     if(!loop.fiber || mco_running() != loop.fiber ||
-       mco_yield(loop.fiber) != MCO_SUCCESS)
+       yieldScript(loop.fiber) != MCO_SUCCESS)
         throw std::runtime_error("Cannot suspend outside a KiriKiri script step");
     return !loop.stopping;
 }

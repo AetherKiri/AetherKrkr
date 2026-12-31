@@ -137,9 +137,23 @@ target_link_libraries(host-window-input PRIVATE Catch2::Catch2 krkr2core
 catch_discover_tests(host-window-input)
 
 if(UNIX AND NOT EMSCRIPTEN)
+    find_package(Threads REQUIRED)
+    if(NOT ANDROID)
+        # TLS addresses can be hoisted across coroutine switches only in
+        # optimized builds. Exercise the native loop even under Debug CI.
+        add_executable(host-script-handoff host-script-handoff.cpp
+            "${KRKR2_TESTS_ROOT}/core/environ/HostScriptLoop.cpp")
+        target_compile_features(host-script-handoff PRIVATE cxx_std_17)
+        target_compile_options(host-script-handoff PRIVATE -O3)
+        target_include_directories(host-script-handoff PRIVATE
+            "${KRKR2_TESTS_ROOT}/core/environ")
+        target_link_libraries(host-script-handoff PRIVATE Threads::Threads)
+        add_test(NAME host-script-handoff COMMAND host-script-handoff)
+        set_tests_properties(host-script-handoff PROPERTIES TIMEOUT 20)
+    endif()
+
     # Exercise the Android and Web script loop independently of the desktop
     # engine's coroutine backend.
-    find_package(Threads REQUIRED)
     add_executable(threaded-script-loop threaded-script-loop.cpp
         "${KRKR2_TESTS_ROOT}/core/environ/HostScriptLoop.cpp"
         "${KRKR2_TESTS_ROOT}/core/visual/godot/GodotGpuBridge.cpp")
