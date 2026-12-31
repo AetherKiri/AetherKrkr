@@ -610,6 +610,54 @@ TEST_CASE("Godot CPU preference does not download GPU-authored sources") {
     CHECK_FALSE(dst.PrefersCpuOperations());
 }
 
+TEST_CASE("Godot window composition keeps GPU layers and subsequent blits resident") {
+    TVPInitTVPGL();
+    TestGpuBridge bridge;
+    GodotRenderManager manager;
+    const tTVPRect rect(0, 0, 256, 256);
+    std::vector<uint32_t> pixels(256u * 256u, 0xff123456u);
+    GodotTexture2D layer(pixels.data(), 1024, 256, 256, TVPTextureFormat::RGBA);
+    GodotTexture2D window(pixels.data(), 1024, 256, 256, TVPTextureFormat::RGBA);
+    window.SetCpuCompositeTarget(true);
+    auto composite = [&](const char *name, GodotTexture2D &src) {
+        tRenderTexRectArray::Element input(&src, rect);
+        manager.OperateRect(manager.GetRenderMethod(name), &window, &window,
+                            rect, tRenderTexRectArray(&input, 1));
+    };
+
+    SECTION("CPU layers alone do not switch the window to GPU composition") {
+        composite("AlphaBlend", layer);
+        CHECK(g_blend_rect_calls == 0);
+        CHECK_FALSE(window.HasPendingGpuWrites());
+        return;
+    }
+
+    REQUIRE(layer.EnsureGpuHandle());
+    layer.MarkGpuDirty();
+    composite("AlphaBlend", layer);
+    REQUIRE(g_blend_rect_calls == 1);
+    CHECK(g_last_blend_mode == TVP_GODOT_GPU_BLEND_ALPHA);
+    CHECK(window.HasPendingGpuWrites());
+    CHECK(window.IsCpuCompositeTarget());
+    CHECK(g_read_rgba_calls == 0);
+
+    SECTION("the next background and overlay do not read back the window") {
+        GodotTexture2D bg(pixels.data(), 1024, 256, 256, TVPTextureFormat::RGBA);
+        composite("CopyColor", bg);
+        CHECK(g_last_blend_mode == TVP_GODOT_GPU_BLEND_COPY_COLOR);
+        composite("AlphaBlend", bg);
+        CHECK(g_blend_rect_calls == 3);
+        CHECK(g_read_rgba_calls == 0);
+    }
+    SECTION("a self-copy still uses the software compositor") {
+        g_uploaded_texture_pixels.resize(pixels.size() * sizeof(uint32_t));
+        composite("Copy", window);
+        CHECK(g_copy_rect_calls == 0);
+        CHECK(g_read_rgba_calls == 1);
+        CHECK_FALSE(window.HasPendingGpuWrites());
+    }
+}
+
 TEST_CASE("Godot CPU-accessed affine layers stay on the ordered GPU path") {
     TVPInitTVPGL();
     TestGpuBridge bridge;

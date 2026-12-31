@@ -1782,12 +1782,21 @@ void GodotRenderManager::OperateRect(iTVPRenderMethod *method, iTVPTexture2D *ta
         !RectAbsSizeMatches(rctar, textures[0].second) &&
         (stretch_type_ & stTypeMask) == stNearest;
 
-    // The layer-manager draw buffer is consumed through the CPU-visible
-    // bitmap interface after each completion.  GPU rect operations on this
-    // target are especially unsafe when a source aliases the destination:
-    // Metal/Vulkan do not define a read-only image and writable storage image
-    // bound to the same resource.  Keep this one semantic boundary on the
-    // software renderer; regular layer textures retain their GPU fast paths.
+    // A GPU-rendered layer (e.g. Live2D) would otherwise be downloaded for
+    // every blend and the completed window uploaded again for presentation.
+    // Keep subsequent background copies and overlays on that same GPU
+    // surface. Never bind the draw buffer as its own sampled source.
+    const bool gpu_composite =
+        dst && dst->IsCpuCompositeTarget() && src && src != dst &&
+        !CpuStagingOnGpuReadback() &&
+        ((method_name == "AlphaBlend" && src->RequiresGpuReadback()) ||
+         (dst->RequiresGpuReadback() &&
+          (method_name == "AlphaBlend" || method_name == "CopyColor" ||
+           method_name == "Copy" || method_name == "CopyOpaqueImage"))) &&
+        RectAbsSizeMatches(rctar, textures[0].second) &&
+        RectBoundsInsideTexture(rctar, dst) &&
+        RectBoundsInsideTexture(textures[0].second, src);
+
     // If this destination was already modified by the GPU, do not append one
     // more GPU blend to a surface that the layer manager will immediately read
     // back. Promote it to the same CPU-composition boundary used by the draw
@@ -1827,8 +1836,8 @@ void GodotRenderManager::OperateRect(iTVPRenderMethod *method, iTVPTexture2D *ta
     }
     if (dst != nullptr && !motion_target_active &&
         !gpu_copy_cpu_destination &&
-        (dst->IsCpuCompositeTarget() || cpu_staging_transition ||
-         cpu_resident_copy)) {
+        ((dst->IsCpuCompositeTarget() && !gpu_composite) ||
+         cpu_staging_transition || cpu_resident_copy)) {
         if (method_name == "Copy") {
             CountCopyFallbackReason(dst->IsCpuCompositeTarget()
                                         ? "cpu_composite_target"
