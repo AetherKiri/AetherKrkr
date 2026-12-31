@@ -14453,11 +14453,11 @@ tTJSNC_Layer::tTJSNC_Layer() : tTJSNativeClass(TJS_W("Layer")) {
         iTJSDispatch2 *metainfo = nullptr;
         if(numparams >= 3 && param[2]->Type() == tvtObject) {
             tTJSVariantClosure options = param[2]->AsObjectClosureNoAddRef();
-            ttstr pimgStorage;
+            ttstr storage;
             ttstr pimgSeton;
-            if(TVPLayerGetObjectString(options, TJS_W("storage"), pimgStorage) &&
+            if(TVPLayerGetObjectString(options, TJS_W("storage"), storage) &&
                TVPLayerGetObjectString(options, TJS_W("seton"), pimgSeton) &&
-               TVPLayerLoadPimgComposite(_this, pimgStorage, pimgSeton, key,
+               TVPLayerLoadPimgComposite(_this, storage, pimgSeton, key,
                                          &metainfo)) {
                 try {
                     if(result)
@@ -14470,6 +14470,20 @@ tTJSNC_Layer::tTJSNC_Layer() : tTJSNativeClass(TJS_W("Layer")) {
                 if(metainfo)
                     metainfo->Release();
                 return TJS_S_OK;
+            }
+            // A diff loader can synthesize a PNG name for a standalone base
+            // that is also referenced by a DREF. Only resolve that exact base
+            // request. Leave real PNGs and separate overlays to the script.
+            if(!storage.IsEmpty() && name == storage + TJS_W(".png") &&
+               !TVPIsExistentStorage(name)) {
+                ttstr diff;
+                if(TVPLayerGetObjectString(options, TJS_W("diff"), diff) &&
+                   diff == storage &&
+                   TVPIsExistentStorage(storage + TJS_W(".dref"))) {
+                    const ttstr tlg = storage + TJS_W(".tlg");
+                    if(TVPIsExistentStorage(tlg))
+                        name = tlg;
+                }
             }
         }
         metainfo = _this->LoadImages(name, key);
