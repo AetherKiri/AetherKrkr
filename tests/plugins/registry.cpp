@@ -8,7 +8,10 @@
 #include "tjsDictionary.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <utility>
 #include <vector>
 
@@ -301,6 +304,69 @@ TEST_CASE("GLAlphaMovie exposes texture-atlas frame upload") {
     const tTJSVariant copyFrame =
         getProp(alphaMovie, TJS_W("copyNextImageToTexture"));
     CHECK(copyFrame.Type() == tvtObject);
+}
+
+TEST_CASE("AlphaMovie stop preserves frame metadata for end-of-playback callbacks") {
+    ensurePluginRegistryRuntime();
+    REQUIRE(ncbAutoRegister::LoadModule(TJS_W("AlphaMovie.dll")));
+
+    // Only the AJPM header and quantization tables are accessed in this test.
+    struct Clip {
+        std::filesystem::path path = std::filesystem::temp_directory_path() /
+            ("aether-amv-" + std::to_string(std::chrono::steady_clock::now()
+                                                .time_since_epoch().count()) + ".amv");
+        ~Clip() {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    } clip;
+    {
+        unsigned char header[40 + 2 * 64] = {'A', 'J', 'P', 'M'};
+        header[4] = header[12] = sizeof(header);
+        header[20] = 31; // frames
+        header[28] = 30; // frame rate
+        header[32] = header[34] = 16; // width and height
+        header[36] = 2; // two quantization tables
+        std::ofstream out(clip.path, std::ios::binary);
+        out.write(reinterpret_cast<const char *>(header), sizeof(header));
+        REQUIRE(out.good());
+    }
+
+    auto cls = getGlobalProp(TJS_W("AlphaMovie"));
+    iTJSDispatch2 *instance = nullptr;
+    REQUIRE(TJS_SUCCEEDED(cls.AsObjectClosureNoAddRef().CreateNew(
+        0, nullptr, nullptr, &instance, 0, nullptr, nullptr)));
+    REQUIRE(instance != nullptr);
+    tTJSVariant movie(instance, instance);
+    instance->Release();
+    auto call = [&](const tjs_char *name, tTJSVariant *arg = nullptr) {
+        tTJSVariant result;
+        REQUIRE(TJS_SUCCEEDED(instance->FuncCall(0, name, nullptr, &result,
+                                                arg ? 1 : 0, &arg, instance)));
+        return result;
+    };
+    tTJSVariant path(ttstr(clip.path.string()));
+    call(TJS_W("open"), &path);
+    SECTION("after the last frame") {
+        call(TJS_W("play"));
+        REQUIRE(getProp(movie, TJS_W("numOfFrame")).AsInteger() == 31);
+        setProp(instance, TJS_W("frame"), tTJSVariant(30));
+        call(TJS_W("stop"));
+        CHECK(getProp(movie, TJS_W("frame")).AsInteger() == 30);
+    }
+    SECTION("immediately after asynchronous open") {
+        call(TJS_W("stop"));
+    }
+    call(TJS_W("stop"));
+    CHECK_FALSE(call(TJS_W("isPlaying")).AsInteger());
+    REQUIRE(getProp(movie, TJS_W("numOfFrame")).AsInteger() == 31);
+    CHECK(getProp(movie, TJS_W("screenWidth")).AsInteger() == 16);
+    call(TJS_W("play"));
+    CHECK(call(TJS_W("isPlaying")).AsInteger());
+    CHECK(getProp(movie, TJS_W("numOfFrame")).AsInteger() == 31);
+    CHECK(getProp(movie, TJS_W("frame")).AsInteger() == 0);
+    call(TJS_W("clear"));
+    CHECK(getProp(movie, TJS_W("numOfFrame")).AsInteger() == 0);
 }
 
 TEST_CASE("krkrgles module loads in every build profile") {

@@ -1376,6 +1376,7 @@ private:
     {
         None,
         Amv,
+        StoppedAmv,
         Ffmpeg,
     };
 
@@ -1388,7 +1389,9 @@ private:
     void startAmvOpenAsync(tTJSString fileName);
     bool finishAmvOpenAsync();
     bool finishAmvOpenBlocking();
-    void cancelAmvOpenAsync();
+    void setAmvMetadata(const AlphaMovieHeader& header);
+    void cancelAmvOpenAsync(bool keepMetadata = false);
+    void releasePlayback(bool keepAmv);
     void removeAmvOpenCallback();
     void startAmvDecodeWorker();
     void stopAmvDecodeWorker();
@@ -1626,10 +1629,7 @@ bool tTJSNI_AlphaMovie::finishAmvOpenAsync()
     filePtr = stream;
     _header = header;
     memcpy(qtbl, tables, sizeof(qtbl));
-    _numOfFrame = _header.frame_cnt;
-    _FPSRate = _header.frame_rate;
-    _screenWidth = _header.width;
-    _screenHeight = _header.height;
+    setAmvMetadata(_header);
     frameInfoList.assign(static_cast<size_t>(_numOfFrame), AlphaMovieFrame{});
     amvReadyFrames_.assign(static_cast<size_t>(_numOfFrame), AlphaMovieReadyFrame{});
     amvFirstFrameOffset_ = _header.quantaization_table_size_plus_hdr_size;
@@ -1662,12 +1662,24 @@ bool tTJSNI_AlphaMovie::finishAmvOpenBlocking()
     return finishAmvOpenAsync();
 }
 
-void tTJSNI_AlphaMovie::cancelAmvOpenAsync()
+void tTJSNI_AlphaMovie::setAmvMetadata(const AlphaMovieHeader& header)
+{
+    _numOfFrame = header.frame_cnt;
+    _FPSRate = header.frame_rate;
+    _screenWidth = header.width;
+    _screenHeight = header.height;
+}
+
+void tTJSNI_AlphaMovie::cancelAmvOpenAsync(bool keepMetadata)
 {
     if (amvOpenThread_.joinable())
         amvOpenThread_.join();
 
     std::lock_guard<std::mutex> lock(amvOpenMutex_);
+    // stop() can precede the first frame. Consume the completed header
+    // without allocating a texture or starting a decoder just to stop it.
+    if (keepMetadata && amvOpenReady_)
+        setAmvMetadata(amvOpenHeader_);
     if (amvOpenStream_ != nullptr)
     {
         delete amvOpenStream_;
@@ -1923,10 +1935,7 @@ void tTJSNI_AlphaMovie::open(tTJSString fileName)
     // header
     filePtr->SetPosition(0);
     _header.parseAMVHeader(filePtr);
-    _numOfFrame = _header.frame_cnt;
-    _FPSRate = _header.frame_rate;
-    _screenWidth = _header.width;
-    _screenHeight = _header.height;
+    setAmvMetadata(_header);
 
     // quantaization_table
     if (_header.alpha_decode_attr == 2) // qtbl = 64 * 2
@@ -2836,18 +2845,25 @@ tjs_int tTJSNI_AlphaMovie::GetScreenHeight()
 
 void tTJSNI_AlphaMovie::clear()
 {
+    releasePlayback(false);
+    amvFileName_.Clear();
+    _numOfFrame = 0;
+    _frame = 0;
+}
+
+void tTJSNI_AlphaMovie::releasePlayback(bool keepAmv)
+{
     removeAmvOpenCallback();
     pendingAmvLayer_.Clear();
     stopAmvDecodeWorker();
-    cancelAmvOpenAsync();
+    cancelAmvOpenAsync(keepAmv);
     closeFfmpeg();
     for (size_t i = 0; i < frameInfoList.size(); i++)
     {
         if (frameInfoList.at(i).ptrData != nullptr)
             delete[] frameInfoList.at(i).ptrData;
     }
-    // clear() is also the lifecycle boundary after a long fast-forward.  A
-    // vector clear retains its peak capacity, so a single oversized AMV frame
+    // A vector clear retains its peak capacity, so a single oversized AMV frame
     // would keep its compressed/YUV/RGBA work buffers resident until the
     // plugin object is destroyed.  Swap with empty vectors to return that
     // transient storage immediately.
@@ -2859,7 +2875,6 @@ void tTJSNI_AlphaMovie::clear()
     std::vector<int16_t>().swap(amvScratchIdc_);
     sws_freeContext(amvImageConvertContext_);
     amvImageConvertContext_ = nullptr;
-    _numOfFrame = 0;
     if (filePtr != nullptr)
     {
         delete filePtr;
@@ -2870,10 +2885,8 @@ void tTJSNI_AlphaMovie::clear()
         delete m_BmpBits;
         m_BmpBits = nullptr;
     }
-    backend_ = Backend::None;
+    backend_ = keepAmv ? Backend::StoppedAmv : Backend::None;
     _isPlaying = false;
-    _numOfFrame = 0;
-    _frame = 0;
     textureFrameCursor_ = 0;
     textureLastFrame_ = -1;
     amvFirstFrameOffset_ = 0;
@@ -3116,6 +3129,9 @@ bool tTJSNI_AlphaMovie::isPlaying()
 
 void tTJSNI_AlphaMovie::play()
 {
+    // A stopped AMV retains its identity but no stream or decoded frames.
+    if (backend_ == Backend::StoppedAmv)
+        open(amvFileName_);
     if (backend_ == Backend::Ffmpeg && ffmpegMovie_)
     {
         ffmpegMovie_->Play();
@@ -3135,9 +3151,11 @@ void tTJSNI_AlphaMovie::stop()
         _isPlaying = false;
         return;
     }
-    clear();
+    // The final flip callback can still read frame and take a remainder
+    // by numOfFrame after stop(). Only clear() discards those properties.
+    if (backend_ == Backend::Amv)
+        releasePlayback(true);
     _isPlaying = false;
-    _frame = 0;
 }
 
 void tTJSNI_AlphaMovie::setPosition(tjs_int x, tjs_int y)
