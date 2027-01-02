@@ -1169,8 +1169,6 @@ private:
 
         tTVPBaseTexture *Src1Bmp; // tutDivisible
         tTVPBaseTexture *Src2Bmp; // tutDivisible
-        int SnapshotWarmupFrames;
-        bool SkipSnapshotFrame;
         // This layer may supply either side of a transition. Its snapshot
         // outlives an individual CPU or GPU cache completion.
         bool PageChanged = false;

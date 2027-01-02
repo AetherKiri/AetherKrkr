@@ -3660,8 +3660,6 @@ tTJSNI_BaseLayer::tTJSNI_BaseLayer() {
     TransWithChildren = false;
     TransDrawable.Src1Bmp = nullptr;
     TransDrawable.Src2Bmp = nullptr;
-    TransDrawable.SnapshotWarmupFrames = 0;
-    TransDrawable.SkipSnapshotFrame = false;
     DestSLP = nullptr;
     SrcSLP = nullptr;
     TransCompEventPrevented = false;
@@ -11976,14 +11974,7 @@ void tTJSNI_BaseLayer::BeforeCompletion() {
     const bool use_cached_transition_frames =
         TransUpdateType == tutDivisible ||
         TransUpdateType == tutDivisibleFade;
-    TransDrawable.SkipSnapshotFrame = false;
-    if(InTransition && TransWithChildren && use_cached_transition_frames &&
-       TransDrawable.SnapshotWarmupFrames > 0) {
-        --TransDrawable.SnapshotWarmupFrames;
-        TransDrawable.SkipSnapshotFrame = true;
-    }
-    if(InTransition && TransWithChildren && use_cached_transition_frames &&
-       !TransDrawable.SkipSnapshotFrame) {
+    if(InTransition && TransWithChildren && use_cached_transition_frames) {
         // Transition ticks use temporary updates, leaving the page caches
         // clean. Actual child changes (e.g. text appearing one glyph at a
         // time) dirty only the affected page, including a hidden source.
@@ -12512,14 +12503,6 @@ void tTJSNI_BaseLayer::Draw_GPU(tTVPDrawable *target, int x, int y,
         // rearrange pipe line for transition
         if(InTransition && TransWithChildren) {
             TransDrawable.Init(this, target);
-            // UI scripts can finish hiding/reparenting outgoing controls one
-            // event tick after StartTransition. Keep the last presented frame
-            // during that tick instead of exposing and freezing the transient
-            // half-torn-down layer tree.
-            if(TransDrawable.SkipSnapshotFrame) {
-                CurrentDrawTarget = nullptr;
-                return;
-            }
             // BeforeCompletion has already produced stable, fully-composited
             // source pages for divisible-fade transitions. Rewalking and
             // recompositing the complete child tree here is redundant: the
@@ -13790,8 +13773,6 @@ void tTJSNI_BaseLayer::StartTransition(const ttstr &name, bool withchildren,
         delete TransDrawable.Src2Bmp;
         TransDrawable.Src1Bmp = nullptr;
         TransDrawable.Src2Bmp = nullptr;
-        TransDrawable.SnapshotWarmupFrames = 0;
-        TransDrawable.SkipSnapshotFrame = false;
         if(TransWithChildren) {
             IncCacheEnabledCount();
             if(transsource)
@@ -13884,8 +13865,6 @@ void tTJSNI_BaseLayer::InternalStopTransition() {
         delete TransDrawable.Src2Bmp;
         TransDrawable.Src1Bmp = nullptr;
         TransDrawable.Src2Bmp = nullptr;
-        TransDrawable.SnapshotWarmupFrames = 0;
-        TransDrawable.SkipSnapshotFrame = false;
 
         // unregister idle event handler
         if(!TransSelfUpdate)
