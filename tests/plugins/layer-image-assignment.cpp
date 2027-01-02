@@ -223,3 +223,66 @@ TEST_CASE("a transparent edit keeps its caret legible on dark artwork",
     CHECK(runtime.value(TJS_W("caret.getMainPixel(1,1)")) == expected);
     runtime.run(TJS_W("invalidate caret;"));
 }
+
+TEST_CASE("a crossfade follows incoming pixels painted after its first frame",
+          "[layer][image][transition]") {
+    ImageRuntime runtime;
+    runtime.run(TJS_W(
+        "primary.setSize(64, 32); primary.setImageSize(64, 32);"
+        "var frame = new Layer(window, pool);"
+        "frame.setSize(64, 32); frame.setImageSize(64, 32);"
+        "target.type = 1; source.type = 2;"
+        "target.fillRect(0, 0, 64, 32, 0xffff0000);"
+        "source.fillRect(0, 0, 64, 32, 0);"));
+    SECTION("the incoming layer is painted directly") {
+        runtime.run(TJS_W("var page = source;"));
+    }
+    SECTION("a child of the incoming layer is painted") {
+        runtime.run(TJS_W(
+            "var page = new Layer(window, source);"
+            "page.setSize(64, 32); page.setImageSize(64, 32);"
+            "page.type = 2; page.fillRect(0, 0, 64, 32, 0); page.visible = true;"));
+    }
+    runtime.run(TJS_W(
+        "var tick = 0;"
+        "target.beginTransition('crossfade', true, source,"
+        "    %['time' => 100, 'selfupdate' => true,"
+        "      'callback' => function() { return tick; }]);"
+        "frame.piledCopy(0, 0, primary, 0, 0, 64, 32);"));
+    CHECK(runtime.value(TJS_W("frame.getMainPixel(0, 0)")) == 0xff0000);
+
+    // The midpoint must blend the red outgoing page with the newly painted
+    // green page, not the transparent pixels present at beginTransition.
+    runtime.run(TJS_W(
+        "tick = 50; page.fillRect(0, 0, 64, 32, 0xff00ff00);"
+        "frame.piledCopy(0, 0, primary, 0, 0, 64, 32);"));
+    const auto middle = runtime.value(TJS_W("frame.getMainPixel(0, 0)"));
+    // Fixed-point blending and an extra child composite can each round down.
+    const auto check_channel = [](int actual, int expected) {
+        CHECK(actual >= expected - 3);
+        CHECK(actual <= expected + 3);
+    };
+    check_channel((middle >> 16) & 255, 128);
+    check_channel((middle >> 8) & 255, 128);
+
+    // A partial repaint must leave the rest of the incoming page intact.
+    runtime.run(TJS_W(
+        "tick = 75;"
+        "page.fillRect(0, 0, 32, 32, 0xff0000ff);"
+        "frame.piledCopy(0, 0, primary, 0, 0, 64, 32);"));
+    const auto left = runtime.value(TJS_W("frame.getMainPixel(0, 0)"));
+    const auto right = runtime.value(TJS_W("frame.getMainPixel(48, 0)"));
+    CHECK((left & 0xff00) == 0);
+    check_channel(left & 255, 191);
+    CHECK((right & 255) == 0);
+    check_channel((right >> 8) & 255, 191);
+    // Keep the clock fixed. The outgoing page can also animate while
+    // the incoming page is still being composed.
+    runtime.run(TJS_W(
+        "target.fillRect(0, 0, 64, 32, 0xffffffff);"
+        "frame.piledCopy(0, 0, primary, 0, 0, 64, 32);"));
+    const auto live = runtime.value(TJS_W("frame.getMainPixel(0, 0)"));
+    check_channel((live >> 8) & 255, 64);
+    check_channel(live & 255, 255);
+    runtime.run(TJS_W("target.stopTransition(); invalidate frame;"));
+}

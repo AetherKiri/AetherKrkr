@@ -14,6 +14,7 @@ extern "C" {
 #include "VideoOvlImpl.h"
 #include "LayerIntf.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
@@ -212,15 +213,17 @@ void TVPMoviePlayer::SetAudioBalance(long balance) {
 }
 
 void TVPMoviePlayer::SetAudioVolume(long volume) {
-    iTVPSoundBuffer *alsound = GetSoundDevice();
-    if(alsound)
-        alsound->SetVolume(volume / 100000.f);
+    if(auto *audio = m_pPlayer->GetAudioPlayer()) {
+        if(auto *device = audio->GetOutputDevice())
+            device->SetVolume(volume / 100000.f);
+    }
 }
 
 void TVPMoviePlayer::GetAudioVolume(long *volume) {
-    iTVPSoundBuffer *alsound = GetSoundDevice();
-    if(alsound)
-        *volume = alsound->GetVolume() * 100000;
+    if(auto *audio = m_pPlayer->GetAudioPlayer()) {
+        if(auto *device = audio->GetOutputDevice())
+            *volume = static_cast<long>(std::lround(device->GetVolume() * 100000));
+    }
 }
 
 void TVPMoviePlayer::GetNumberOfAudioStream(unsigned long *streamCount) {

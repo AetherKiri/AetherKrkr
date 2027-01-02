@@ -5,6 +5,7 @@
 #include "StorageImpl.h"
 #include "UtilStreams.h"
 #include "movie/ffmpeg/VideoPlayer.h"
+#include "movie/ffmpeg/AudioDevice.h"
 
 #include <atomic>
 #include <chrono>
@@ -36,6 +37,17 @@ bool WaitUntil(Predicate done) {
     return done();
 }
 } // namespace
+
+TEST_CASE("Movie gain survives a missing or recreated output stream", "[movie][volume]") {
+    KRMovie::CDVDAudio audio(nullptr);
+    CHECK(audio.GetVolume() == 1.0f);
+    audio.SetVolume(0.25f);
+    CHECK(audio.GetVolume() == 0.25f);
+    audio.Destroy();
+    CHECK(audio.GetVolume() == 0.25f);
+    audio.SetVolume(0.0f);
+    CHECK(audio.GetVolume() == 0.0f);
+}
 
 TEST_CASE("Movie EOF waits for presentation on every pass", "[movie][playback]") {
     // The entire stream fits in the demux queue. Hold the pictures past
