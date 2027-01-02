@@ -20,7 +20,8 @@ public:
 
     ~CDVDAudio();
 
-    // void SetVolume(float fVolume);
+    void SetVolume(float volume);
+    float GetVolume();
     // void SetDynamicRangeCompression(long drc);
     // float GetCurrentAttenuation();
     void Pause();
@@ -78,6 +79,7 @@ protected:
     int m_iBitsPerSample;
     bool m_bPassthrough;
     double m_playbackRate;
+    float m_volume = 1.0f;
     CAEChannelInfo m_channelLayout;
     bool m_bPaused;
 
